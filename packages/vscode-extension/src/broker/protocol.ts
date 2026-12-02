@@ -59,6 +59,24 @@ export interface TaskEnvelope {
   contextFiles: string[];
   originProvider: ProviderId;
   linkedConversationId?: string;
+  /** Explicit provider identity for a native conversation link; never inferred from titles or paths. */
+  linkedProvider?: ProviderId;
+  automaticRoutingDecision?: {
+    provider: ProviderId;
+    model?: string;
+    endpoint: string;
+    contextHintTokens: number;
+    plannerModel: string;
+    candidateId: string;
+    difficulty: "simple" | "moderate" | "complex" | "unknown";
+    taskType: string;
+    taskScale: string;
+    estimatedInputTokens: number;
+    tokenEstimateMethod: string;
+    candidateEvidence: string[];
+    reason: string;
+    decidedAt: string;
+  };
   privacy: "local" | "private" | "external-approved";
   status: TaskStatus;
   revision: number;
@@ -206,6 +224,7 @@ export interface CreateTaskInput {
   workspacePath?: string;
   contextFiles?: string[];
   linkedConversationId?: string;
+  linkedProvider?: ProviderId;
   privacy?: TaskEnvelope["privacy"];
   budget?: Partial<BudgetPolicy>;
   idempotencyKey?: string;
@@ -216,7 +235,7 @@ export interface CreateTaskInput {
 
 export interface DelegateTaskInput {
   taskId: string;
-  provider: ProviderId;
+  provider: ProviderId | "auto";
   prompt: string;
   expectedRevision: number;
   idempotencyKey?: string;
@@ -237,7 +256,7 @@ export interface AgentAdapter {
   readonly provider: ProviderId;
   discover(): Promise<AgentCapability>;
   connectConversation(conversationId: string): Promise<void>;
-  submit(task: TaskEnvelope, prompt: string): Promise<{ text: string; provider: ProviderId }>;
+  submit(task: TaskEnvelope, prompt: string, options?: { model?: string; taskType?: string; taskScale?: string; endpoint?: string; contextHintTokens?: number }): Promise<{ text: string; provider: ProviderId; model?: string }>;
   cancel(taskId: string): Promise<void>;
 }
 

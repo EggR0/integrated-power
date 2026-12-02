@@ -339,6 +339,9 @@ $candidates = foreach ($row in $registry) {
     }
 
     $taskScore = ConvertTo-NormalizedScore (Get-TaskScore -Row $row -Type $TaskType)
+    $contextHintTokens = if ($null -ne (Get-PropertyValue $row "ContextHintTokens" $null)) {
+        [int](ConvertTo-Number (Get-PropertyValue $row "ContextHintTokens" 0) 0)
+    } else { $null }
     $speedScore = ConvertTo-NormalizedScore (ConvertTo-Number (Get-PropertyValue $row "SpeedScore" 5) 5)
     $reliabilityPrior = ConvertTo-Number (Get-PropertyValue $row "ReliabilityPrior" 0.6) 0.6
     $history = if ($historyByModel.ContainsKey($model)) { $historyByModel[$model] } else { $null }
@@ -385,6 +388,7 @@ $candidates = foreach ($row in $registry) {
         TaskType = $TaskType
         TaskScale = $TaskScale
         Score = [math]::Round($score, 4)
+        ContextHintTokens = $contextHintTokens
         Installed = $installed
         TaskScore = [math]::Round($taskScore, 3)
         HistoricalSuccessRate = [math]::Round($successRate, 3)
@@ -517,6 +521,7 @@ $reason = if ($selectionBasis -eq "user_default") {
 $result = [pscustomobject]@{
     Status = "ready"
     SelectedModel = $selected.Model
+        Endpoint = $OllamaEndpoint
     Provider = $selected.Provider
     TaskType = $TaskType
     TaskScale = $TaskScale

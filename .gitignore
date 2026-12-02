@@ -47,6 +47,7 @@ scratch/
 .synthetic-workspace
 .integrated-power/
 .system_generated/
+packages/vscode-extension/assets/ai-ops/
 .aider*
 target/
 src-tauri/target/

@@ -560,11 +560,14 @@ function renderTokenStatus(tokenStatus) {
             const { isIde, isAgy2 } = resolveWebviewAccountFlags(email, acc, status);
             const hasErr = Boolean(acc?.error);
             const badge = formatWebviewActiveBadge(isIde, isAgy2, hasErr);
-            const fmtPct = (v) => (IPQuota?.formatQuotaPercentage ? IPQuota.formatQuotaPercentage(v, 1) : Number(v).toFixed(1));
+            const fmtPct = (v, label, resetTime) => {
+              const active = Boolean(IPQuota?.isResetCountdownActive && IPQuota.isResetCountdownActive(label, resetTime));
+              return IPQuota?.formatQuotaPercentage ? IPQuota.formatQuotaPercentage(v, 1, active) : Number(v).toFixed(1);
+            };
             const summaryItems = [];
-            if (acc?.antigravityPercentage != null) summaryItems.push(`<span>Gemini 5h: <strong>${fmtPct(acc.antigravityPercentage)}%</strong></span>`);
-            if (acc?.argonWeeklyPercentage != null) summaryItems.push(`<span>Argon 주간: <strong>${fmtPct(acc.argonWeeklyPercentage)}%</strong></span>`);
-            if (acc?.opusPercentage != null) summaryItems.push(`<span>Claude: <strong>${fmtPct(acc.opusPercentage)}%</strong></span>`);
+            if (acc?.antigravityPercentage != null) summaryItems.push(`<span>Gemini 5h: <strong>${fmtPct(acc.antigravityPercentage, "5Hours", acc.antigravityResetTime)}%</strong></span>`);
+            if (acc?.argonWeeklyPercentage != null) summaryItems.push(`<span>Argon 주간: <strong>${fmtPct(acc.argonWeeklyPercentage, "Weekly", acc.argonWeeklyResetTime)}%</strong></span>`);
+            if (acc?.opusPercentage != null) summaryItems.push(`<span>Claude: <strong>${fmtPct(acc.opusPercentage, "5Hours", acc.opusResetTime)}%</strong></span>`);
             return `
               <div class="account-card" style="padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); font-size: 11px; min-width: 0;">
                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; min-width: 0;">

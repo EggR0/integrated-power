@@ -6,6 +6,10 @@ export interface BrokerDashboardState {
   workspaceName: string;
   tasks: TaskEnvelope[];
   approvals: ApprovalRequest[];
+  aiOpsSessions?: AiOpsSessionSummary[];
+  aiOpsError?: string;
+  aiOpsManagerMessage?: string;
+  aiOpsTaskState?: string;
   platforms?: {
     localOnline: boolean;
     codexOnline: boolean;
@@ -17,6 +21,24 @@ export interface BrokerDashboardState {
   error?: string;
   loading?: boolean;
   busy?: boolean;
+}
+
+export interface AiOpsSessionSummary {
+  session_id: string;
+  native_id?: string;
+  provider: string;
+  tool: string;
+  model?: string | string[] | null;
+  project_name?: string | null;
+  started_at?: string | number | null;
+  last_activity_at?: string | number | null;
+  native_terminal?: { id: string; at?: string | number; reason?: string } | null;
+  broker_terminal?: { id: string; at?: string | number; reason?: string } | null;
+  audit_status: string;
+  audit_eligible: boolean;
+  linked_task_id?: string;
+  linked_task_status?: string;
+  review_summary?: { review_date?: string; should_save?: boolean; task_type?: string; has_mistake?: boolean; mistake?: string; prevention?: string; knowledge?: string[] };
 }
 
 export interface ArtifactRef {
@@ -283,6 +305,7 @@ export type WebviewToExtensionMessage =
   | { type: "prewarm"; model?: string; window?: "5h" | "weekly" }
   | { type: "setPrewarmMode"; mode: PrewarmMode; target?: string }
   | { type: "refreshBroker" }
+  | { type: "aiOpsManage"; action: "status" | "register" | "start" | "pause" | "resume" | "remove" | "configure"; endpoint?: string }
   | { type: "createBrokerTask"; title: string; goal: string; originProvider: ProviderId; tags?: string[]; recommendedProvider?: ProviderId; rawInput?: string }
   | { type: "requestClassifyMenu"; taskId: string; expectedRevision: number }
   | { type: "classifyBrokerTask"; taskId: string; expectedRevision: number; provider?: ProviderId; mode?: "offline" | "agent" }

@@ -25,7 +25,7 @@ import {
   clamp,
 } from "./capacity";
 import { calculateEffective5HourQuota } from "./capacity";
-import { formatQuotaPercentage, formatRefreshCountdown, formatTokenCount } from "./format";
+import { formatQuotaPercentage, formatRefreshCountdown, formatTokenCount, isResetCountdownActive } from "./format";
 
 /** Build the existing desktop gauge divider gradient for an equal-segment track. */
 export function buildGaugeTickGradient(segments: number): string {
@@ -79,6 +79,7 @@ export interface TokenMetric {
   canPrewarm: boolean;
   isReady: boolean;
   isPrewarmed: boolean;
+  isActiveCountdown: boolean;
 }
 
 /** One entry in the Best / Lowest summary (a single window). */
@@ -191,9 +192,31 @@ export function buildTokenMetric(
     }
   }
 
-  const displayPercentage = isWeeklyExhausted ? 0.0 : percentage;
-  const pct2 = percentage !== undefined ? formatQuotaPercentage(percentage, 2) : undefined;
-  const pct1 = percentage !== undefined ? formatQuotaPercentage(percentage, 1) : undefined;
+  let effectiveResetTime = rawResetTime;
+  if (isWeeklyExhausted && pairedWeeklyPrefix) {
+    const pairedResetTime = status[`${pairedWeeklyPrefix}ResetTime`] as string | undefined;
+    if (pairedResetTime) {
+      effectiveResetTime = pairedResetTime;
+    }
+  }
+
+  const nowMs = Date.now();
+  const resetDate = effectiveResetTime ? new Date(effectiveResetTime) : undefined;
+  const resetEpoch = resetDate && !Number.isNaN(resetDate.getTime()) ? resetDate.getTime() : undefined;
+  const diffMs = resetEpoch !== undefined ? resetEpoch - nowMs : undefined;
+  const countdown = formatRefreshCountdown(effectiveResetTime);
+  // Pre-warm requires 100% quota AND a full time window.
+  // If the reset countdown is already actively ticking down (less than full duration),
+  // the window has already started its rolling cycle and is not eligible for prewarm.
+  const is5HourActiveCountdown = label === "5Hours" && isResetCountdownActive("5Hours", effectiveResetTime, nowMs);
+  const isWeeklyActiveCountdown = label === "Weekly" && isResetCountdownActive("Weekly", effectiveResetTime, nowMs);
+  const isActiveCountdown = is5HourActiveCountdown || isWeeklyActiveCountdown;
+
+  const displayPercentage = isWeeklyExhausted
+    ? 0.0
+    : (percentage !== undefined && isActiveCountdown && percentage >= 99.9999 ? 99.99 : percentage);
+  const pct2 = percentage !== undefined ? formatQuotaPercentage(percentage, 2, isActiveCountdown) : undefined;
+  const pct1 = percentage !== undefined ? formatQuotaPercentage(percentage, 1, isActiveCountdown) : undefined;
   const mainText = isWeeklyExhausted
     ? "0.00%"
     : pct2 !== undefined
@@ -213,14 +236,6 @@ export function buildTokenMetric(
     subtextShort = `${pct1}%`;
   }
 
-  let effectiveResetTime = rawResetTime;
-  if (isWeeklyExhausted && pairedWeeklyPrefix) {
-    const pairedResetTime = status[`${pairedWeeklyPrefix}ResetTime`] as string | undefined;
-    if (pairedResetTime) {
-      effectiveResetTime = pairedResetTime;
-    }
-  }
-
   const weeklyExactForPrewarm = pairedWeeklyPrefix ? status[`${pairedWeeklyPrefix}Percentage`] : undefined;
   const weeklyLeftForPrewarm = pairedWeeklyPrefix ? status[`${pairedWeeklyPrefix}TokensLeft`] : undefined;
   const weeklyMaxForPrewarm = pairedWeeklyPrefix ? status[`${pairedWeeklyPrefix}Max`] : undefined;
@@ -230,15 +245,6 @@ export function buildTokenMetric(
   const is5HourAt100 = label === "5Hours" && percentage !== undefined && percentage >= 99.9999 && !isWeeklyExhausted;
   const is5HourReady = is5HourAt100 && weeklyKnownForPrewarm;
   const isWeeklyAt100 = label === "Weekly" && percentage !== undefined && percentage >= 99.9999;
-  const resetDate = effectiveResetTime ? new Date(effectiveResetTime) : undefined;
-  const resetEpoch = resetDate && !Number.isNaN(resetDate.getTime()) ? resetDate.getTime() : undefined;
-  const diffMs = resetEpoch !== undefined ? resetEpoch - Date.now() : undefined;
-  const countdown = formatRefreshCountdown(effectiveResetTime);
-  // Pre-warm requires 100% quota AND a full time window.
-  // If the reset countdown is already actively ticking down (less than full duration),
-  // the window has already started its rolling cycle and is not eligible for prewarm.
-  const is5HourActiveCountdown = label === "5Hours" && diffMs !== undefined && diffMs > 0 && diffMs < 5 * 3600 * 1000 - 15 * 60 * 1000;
-  const isWeeklyActiveCountdown = label === "Weekly" && diffMs !== undefined && diffMs > 0 && diffMs < 168 * 3600 * 1000 - 1 * 3600 * 1000;
   const isPrewarmed = false;
   let refreshFull = "";
   let refreshMedium = "";
@@ -313,6 +319,7 @@ export function buildTokenMetric(
     canPrewarm,
     isReady,
     isPrewarmed,
+    isActiveCountdown,
   };
 }
 

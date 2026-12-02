@@ -103,6 +103,7 @@ if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 
             $credPtr = [Runtime.InteropServices.Marshal]::ReadIntPtr($ptrArray, $i * [IntPtr]::Size)
             $c = [Runtime.InteropServices.Marshal]::PtrToStructure($credPtr, [type][AgyMultiCredCollector.NativeMethods+Credential])
             $target = $c.TargetName
+            if ($target -ne 'gemini:antigravity' -and -not $target.StartsWith('gemini:antigravity:')) { continue }
             $data = Read-Cred $target
             if ($data -and $data.Value) {
                 try {

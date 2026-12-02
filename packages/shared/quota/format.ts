@@ -55,13 +55,35 @@ export function formatRefreshCountdown(value: string | Date | number | null | un
 }
 
 /**
- * Format a percentage (0–100) without rounding sub-100 values (e.g. 99.99833) up to "100.00".
- * Only values >= 99.9999 render as 100; anything below caps at 99.99 / 99.9.
+ * Whether a quota window's reset timer is already actively counting down
+ * (i.e. strictly within the rolling window minus slack, rather than dormant/full).
  */
-export function formatQuotaPercentage(pct: number, decimals = 2): string {
+export function isResetCountdownActive(
+  label: string,
+  resetTime: string | Date | number | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!resetTime) return false;
+  const date = new Date(resetTime);
+  const resetEpoch = date.getTime();
+  if (Number.isNaN(resetEpoch)) return false;
+  const diffMs = resetEpoch - nowMs;
+  if (diffMs <= 0) return false;
+  if (label === "Weekly") {
+    return diffMs < 168 * 3600 * 1000 - 1 * 3600 * 1000;
+  }
+  return diffMs < 5 * 3600 * 1000 - 15 * 60 * 1000;
+}
+
+/**
+ * Format a percentage (0–100) without rounding sub-100 values (e.g. 99.99833) up to "100.00".
+ * When `capBelow100` is true (active countdown), even 100 caps at 99.99 / 99.9 / 99.
+ * Otherwise, only values >= 99.9999 render as 100; anything below caps at 99.99 / 99.9.
+ */
+export function formatQuotaPercentage(pct: number, decimals = 2, capBelow100 = false): string {
   if (!Number.isFinite(pct)) return (0).toFixed(decimals);
   const clamped = Math.max(0, Math.min(100, pct));
-  if (clamped >= 99.9999) return (100).toFixed(decimals);
+  if (!capBelow100 && clamped >= 99.9999) return (100).toFixed(decimals);
   const formatted = clamped.toFixed(decimals);
   if (Number(formatted) >= 100) {
     const step = Math.pow(10, -decimals);

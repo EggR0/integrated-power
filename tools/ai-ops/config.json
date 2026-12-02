@@ -1,0 +1,20 @@
+{
+  "poll_seconds": 15,
+  "result_idle_seconds": 1800,
+  "repo_root": "D:/Workspace/Integrated POWER",
+  "asset_root": null,
+  "local_scripts_root": null,
+  "local_model_endpoint": null,
+  "local_model": "Qwen3.8-27B-AWQ",
+  "state_dir": "D:/Workspace/ai-ops/state",
+  "codex_sessions": "%USERPROFILE%/.codex/sessions",
+  "codex_archived_sessions": "%USERPROFILE%/.codex/archived_sessions",
+  "hermes_db": "%LOCALAPPDATA%/hermes/state.db",
+  "obsidian_models": "D:/obsidian/Models",
+  "obsidian_knowledge": "D:/obsidian/Knowledge",
+  "antigravity_stores": [
+    { "tool": "Antigravity 2.0", "path": "%USERPROFILE%/.gemini/antigravity" },
+    { "tool": "Antigravity IDE", "path": "%USERPROFILE%/.gemini/antigravity-ide" },
+    { "tool": "agy CLI", "path": "%USERPROFILE%/.gemini/antigravity-cli" }
+  ]
+}

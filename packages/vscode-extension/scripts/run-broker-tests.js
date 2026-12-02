@@ -9,6 +9,7 @@ const { parseRunJsonl, parseLocalLlmMetricsCsv } = require("../../shared/telemet
 const { BrokerClient } = require("../out/broker/client");
 const { scanLiveTokenStatus } = require("../out/broker/tokenScanner");
 const { selectCodexRateLimitWindows } = require("../out/broker/codexAppServer");
+const { rankLocalModelCandidates, rankCodexCatalogCandidates } = require("../out/broker/router");
 const { findExecutableOnPath } = require("../out/broker/executable");
 const {
   EncryptedEventLedger,
@@ -35,6 +36,95 @@ const {
 } = require("../out/broker");
 
 async function main() {
+  {
+    const aiOpsRoot = path.join(path.resolve(__dirname, "../../.."), "tmp", "ai-ops-linked-terminal");
+    fs.rmSync(aiOpsRoot, { recursive: true, force: true });
+    fs.mkdirSync(aiOpsRoot, { recursive: true });
+    const previousAiOpsRoot = process.env.INTEGRATED_POWER_AI_OPS_STATE_ROOT;
+    process.env.INTEGRATED_POWER_AI_OPS_STATE_ROOT = aiOpsRoot;
+    try {
+      const adapter = {
+        provider: "google.antigravity.ide",
+        async discover() { return { provider: this.provider, label: "fixture", available: true, mode: "local", capabilities: ["executor"] }; },
+        async connectConversation() {},
+        async submit() { return { provider: this.provider, text: "completed fixture" }; },
+        async cancel() {},
+      };
+      const linkedBroker = new IntegratedPowerBroker(new EncryptedEventLedger(path.join(aiOpsRoot, "broker", "events.enc.jsonl"), Buffer.alloc(32, 41)), [adapter]);
+      await linkedBroker.initialize();
+      const linkedTask = await linkedBroker.createTask({ title: "linked", goal: "fixture", originProvider: "local.openai-compatible", linkedConversationId: "native-conversation-1", linkedProvider: "google.antigravity.ide" });
+      await linkedBroker.delegate({ taskId: linkedTask.id, provider: "google.antigravity.ide", prompt: "execute", expectedRevision: linkedTask.revision });
+      const terminalRows = fs.readFileSync(path.join(aiOpsRoot, "managed_terminals.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+      const terminal = terminalRows[terminalRows.length - 1];
+      assert.strictEqual(terminal.provider, "google.antigravity.ide");
+      assert.strictEqual(terminal.native_id, "native-conversation-1");
+      assert.strictEqual(terminal.status, "completed");
+      assert.strictEqual(terminal.in_flight, false);
+      assert.ok(terminal.terminal_id && terminal.terminal_at, "linked task terminal identity and time must be stable/evidenced");
+      assert.ok(!Object.keys(terminal).some((key) => /prompt|transcript|tool/i.test(key)), "terminal sidecar must not carry raw session content");
+    } finally {
+      if (previousAiOpsRoot === undefined) delete process.env.INTEGRATED_POWER_AI_OPS_STATE_ROOT;
+      else process.env.INTEGRATED_POWER_AI_OPS_STATE_ROOT = previousAiOpsRoot;
+      fs.rmSync(aiOpsRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+  {
+    const selected = rankLocalModelCandidates([
+      { Model: "qwen3.8:27b", Installed: true, VramFit: true, ContextHintTokens: 32768, Score: 0.82, TaskScore: 0.9, HistoricalSamples: 12, HistoricalSuccessRate: 0.92, PrimaryUse: "coding" },
+      { Model: "model-without-context", Installed: true, VramFit: true, Score: 0.99, HistoricalSamples: 0, PrimaryUse: "coding" },
+      { Model: "vram-rejected", Installed: true, VramFit: false, ContextHintTokens: 65536, Score: 0.99, HistoricalSamples: 40, PrimaryUse: "coding" },
+    ], { estimatedInputTokens: 12000, taskType: "coding", preferredModel: "qwen3.8:27b" });
+    assert.strictEqual(selected?.model, "qwen3.8:27b", "automatic local routing requires installed, hardware-fit, context-eligible selector candidates");
+    assert.ok(selected.evidence.some((entry) => entry === "historical-samples:12"), "selector history sample count is explicit");
+    assert.strictEqual(rankLocalModelCandidates([
+      { Model: "unknown-context", Installed: true, VramFit: true, Score: 1 },
+    ], { estimatedInputTokens: 10, taskType: "coding" }), undefined, "unknown context cannot be claimed as eligible");
+  }
+  {
+    const now = Date.now();
+    const quota = { measuredAt: new Date(now - 30_000).toISOString(), remainingPercentage: 72, source: "cli-json", confidence: "reported-quota" };
+    const requirement = { estimatedInputTokens: 12000, now, authorized: true, allowApiSpend: true, quota };
+    const candidates = rankCodexCatalogCandidates([
+      { slug: "gpt-6-sol", context_window: 65536, supported_reasoning_levels: [{ effort: "low" }] },
+      { slug: "unknown-context", supported_reasoning_levels: [{ effort: "low" }] },
+    ], requirement);
+    assert.strictEqual(candidates.length, 1, "Codex eligibility requires exact catalog context and fresh quota evidence");
+    assert.strictEqual(candidates[0].model, "gpt-6-sol");
+    assert.strictEqual(rankCodexCatalogCandidates([{ slug: "gpt-6-sol", context_window: 65536 }], { ...requirement, authorized: false }).length, 0, "external-send approval is mandatory");
+    assert.strictEqual(rankCodexCatalogCandidates([{ slug: "gpt-6-sol", context_window: 65536 }], { ...requirement, quota: { ...quota, measuredAt: new Date(now - 10 * 60_000).toISOString() } }).length, 0, "stale Codex quota is not eligible");
+  }
+  {
+    const routeRoot = path.join(path.resolve(__dirname, "../../.."), "tmp", "ai-ops-route-fixture");
+    fs.rmSync(routeRoot, { recursive: true, force: true });
+    fs.mkdirSync(routeRoot, { recursive: true });
+    const exactModel = "qwen3.8:27b";
+    const plan = {
+      endpoint: "http://127.0.0.1:11434", taskType: "coding", taskScale: "Small",
+      estimatedInputTokens: 1280, tokenEstimateMethod: "utf8-byte/2 conservative local estimate", plannerModel: exactModel,
+      selector: { SelectedModel: exactModel }, contextFiles: [],
+      candidates: [{ model: exactModel, score: 0.83, evidence: ["installed:true", "vram-fit:true", "context-hint:32768"] }],
+    };
+    let routedWorkerModel;
+    const local = {
+      provider: "local.openai-compatible",
+      async discover() { return { provider: this.provider, label: "Local", available: true, mode: "local", capabilities: ["executor"] }; },
+      async connectConversation() {},
+      async submit(task, prompt, options) {
+        if (task.id.endsWith("-auto-route")) return { provider: this.provider, model: exactModel, text: JSON.stringify({ candidateId: `${this.provider}::${exactModel}`, difficulty: "simple", reason: "verified candidate fits estimated context" }) };
+        routedWorkerModel = options?.model;
+        return { provider: this.provider, model: options?.model, text: "worker result" };
+      },
+      async cancel() {},
+    };
+    const autoBroker = new IntegratedPowerBroker(new EncryptedEventLedger(path.join(routeRoot, "broker", "events.enc.jsonl"), Buffer.alloc(32, 67)), [local], async () => plan);
+    await autoBroker.initialize();
+    const task = await autoBroker.createTask({ title: "auto route", goal: "format this", originProvider: "openai.chatgpt.app", workspacePath: "D:/Workspace/Integrated POWER", privacy: "local", budget: { maxParticipants: 1, allowApiSpend: false } });
+    const routedEvent = await autoBroker.delegate({ taskId: task.id, provider: "auto", prompt: "format this", expectedRevision: task.revision });
+    assert.strictEqual(routedEvent.actor, "local.openai-compatible", "auto routing dispatches only the validated candidate provider");
+    assert.strictEqual(routedEvent.payload.routingDecision.model, exactModel, "route decision is persisted with the delegated event");
+    assert.strictEqual(routedWorkerModel, exactModel, "the actual worker receives the exact model selected by the local decision");
+    fs.rmSync(routeRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
   {
     const selected = selectCodexRateLimitWindows({
       rateLimits: { limitId: "codex_other", primary: { usedPercent: 80 }, secondary: { usedPercent: 60 } },
@@ -150,6 +240,15 @@ const { IntegratedPowerBroker, EncryptedEventLedger, startBrokerServer } = requi
 const stateRoot = process.env.BROKER_TEST_STATE_ROOT;
 const workspaceId = 'packaged-fixture';
 const workspaceRoot = path.join(stateRoot, 'workspaces', workspaceId);
+const aiOpsRoot = path.join(stateRoot, 'ai-ops-fixture');
+const aiOpsSessionId = '0123456789abcdef0123456789abcdef';
+const terminalId = 'fixture-terminal';
+fs.mkdirSync(path.join(aiOpsRoot, 'results'), { recursive: true });
+fs.writeFileSync(path.join(aiOpsRoot, 'processed_sessions.json'), JSON.stringify({ sessions: {
+  [aiOpsSessionId]: { native_id: 'native-1', provider: 'google.antigravity.ide', tool: 'Antigravity IDE', model: 'gemini-4-hydrogen-xhigh', project_dir: 'D:/Workspace/project', started_at: '2026-12-01T00:00:00Z', last_activity_at: '2026-12-01T00:01:00Z', terminal_id: terminalId, terminal_at: '2026-12-01T00:02:00Z', terminal_reason: 'completed', review_status: 'reviewed', reviewed_terminal_id: terminalId, prompt: 'PRIVATE_TRANSCRIPT_MARKER', tool_calls: ['PRIVATE_TOOL_MARKER'] },
+}}));
+const terminalSuffix = require('crypto').createHash('sha256').update(terminalId).digest('hex').slice(0, 12);
+fs.writeFileSync(path.join(aiOpsRoot, 'results', aiOpsSessionId + '-finished-' + terminalSuffix + '.json'), JSON.stringify({ should_save: true, review_date: '2026-12-01', has_mistake: true, task_type: 'coding', mistake: 'Sanitized summary', prompt: 'PRIVATE_TRANSCRIPT_MARKER', response: 'PRIVATE_RESPONSE_MARKER' }));
 fs.mkdirSync(path.join(workspaceRoot, '.agent-runs'), { recursive: true });
 fs.mkdirSync(path.join(workspaceRoot, 'reports'), { recursive: true });
 fs.writeFileSync(path.join(workspaceRoot, '.agent-runs', 'runs.jsonl'), JSON.stringify({ id: 'cold-run', status: 'completed' }) + '\n');
@@ -159,12 +258,15 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
   const ledgerPath = path.join(stateRoot, 'broker', 'events.enc.jsonl');
   let broker = new IntegratedPowerBroker(new EncryptedEventLedger(ledgerPath, key), []);
   await broker.initialize();
-  let server = await startBrokerServer(broker, 0);
+  const linkedTask = await broker.createTask({ title: 'linked native session', goal: 'project audit', originProvider: 'google.antigravity.ide', workspacePath: 'D:/Workspace/project', linkedConversationId: 'native-1', linkedProvider: 'google.antigravity.ide' });
+  let server = await startBrokerServer(broker, 0, { aiOpsStateRoot: aiOpsRoot });
   const base = 'http://127.0.0.1:' + server.port;
   const health = await fetch(base + '/health').then((response) => response.json());
   const quotaSettings = await fetch(base + '/v1/settings/quota').then((response) => response.json());
   const runs = await fetch(base + '/v1/runs?workspaceId=' + workspaceId).then((response) => response.json());
   const metrics = await fetch(base + '/v1/metrics/local-llm?workspaceId=' + workspaceId).then((response) => response.json());
+  const aiOps = await fetch(base + '/v1/ai-ops/sessions').then((response) => response.json());
+  const deniedAiOps = await fetch(base + '/v1/ai-ops/sessions', { headers: { origin: 'https://untrusted.example' } });
   const created = await fetch(base + '/v1/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'cold-start continuity', goal: 'persist state', originProvider: 'local.openai-compatible' }) }).then((response) => response.json());
   await server.close();
   broker = new IntegratedPowerBroker(new EncryptedEventLedger(ledgerPath, key), []);
@@ -172,7 +274,7 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
   server = await startBrokerServer(broker, 0);
   const tasks = await fetch('http://127.0.0.1:' + server.port + '/v1/tasks').then((response) => response.json());
   await server.close();
-  if (health.schemaVersion !== 2 || quotaSettings.initialized !== false || runs.runs[0]?.id !== 'cold-run' || metrics.metrics[0]?.taskTitle !== 'cold' || !tasks.tasks.some((task) => task.id === created.task.id)) throw new Error('packaged cold-start HTTP/state continuity failed');
+  if (health.schemaVersion !== 2 || quotaSettings.initialized !== false || runs.runs[0]?.id !== 'cold-run' || metrics.metrics[0]?.taskTitle !== 'cold' || !tasks.tasks.some((task) => task.id === created.task.id) || aiOps.sessions[0]?.linked_task_id !== linkedTask.id || aiOps.sessions[0]?.review_summary?.mistake !== 'Sanitized summary' || JSON.stringify(aiOps).includes('PRIVATE_TRANSCRIPT_MARKER') || JSON.stringify(aiOps).includes('PRIVATE_TOOL_MARKER') || JSON.stringify(aiOps).includes('PRIVATE_RESPONSE_MARKER') || deniedAiOps.status !== 403) throw new Error('packaged cold-start HTTP/state continuity failed');
   process.stdout.write(JSON.stringify({ schemaVersion: health.schemaVersion, runId: runs.runs[0].id, metricTask: metrics.metrics[0].taskTitle, taskId: created.task.id, settingsInitialized: quotaSettings.initialized }));
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 `;
@@ -495,7 +597,7 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
     };
     const isolatedBroker = new IntegratedPowerBroker(new EncryptedEventLedger(path.join(temp, "isolated.enc.jsonl"), Buffer.alloc(32, 8)), [isolatedAdapter, isolatedAdapter2]);
     await isolatedBroker.initialize();
-    const isolatedTask = await isolatedBroker.createTask({ title: "isolation", goal: "write safely", originProvider: isolatedAdapter.provider, workspacePath: gitRoot });
+    const isolatedTask = await isolatedBroker.createTask({ title: "isolation", goal: "write safely", originProvider: isolatedAdapter.provider, workspacePath: gitRoot, privacy: "external-approved", budget: { allowApiSpend: true } });
     await isolatedBroker.delegate({ taskId: isolatedTask.id, provider: isolatedAdapter.provider, prompt: "write", expectedRevision: isolatedTask.revision });
     assert.ok(isolatedBroker.getTask(isolatedTask.id).isolatedWorkspacePath);
     const firstWorkspace = isolatedBroker.getTask(isolatedTask.id).isolatedWorkspacePath;
@@ -1290,11 +1392,119 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
         }),
       });
       try {
+        const readCalls = [];
+        const origReadFileSync = fs.readFileSync;
+        fs.readFileSync = function (filePath, ...rest) {
+          readCalls.push(String(filePath));
+          return origReadFileSync.call(fs, filePath, ...rest);
+        };
+        let healthRes;
+        try {
+          healthRes = await fetch(`http://127.0.0.1:${missingGroupServer.port}/health`).then((r) => r.json());
+        } finally {
+          fs.readFileSync = origReadFileSync;
+        }
+        assert.strictEqual(healthRes.brokerVersion, require("../package.json").version, "/health must report the loaded package/manifest brokerVersion");
+        assert.ok(!readCalls.some((p) => p.includes("broker-manifest.json")), `/health must not re-read broker-manifest.json on disk: ${JSON.stringify(readCalls)}`);
         await fetch(`http://127.0.0.1:${missingGroupServer.port}/v1/tokens/status`).then((r) => r.json());
         const qLogs = await fetch(`http://127.0.0.1:${missingGroupServer.port}/v1/logs?lines=25`).then((r) => r.json());
         assert.ok(qLogs.lines.some((line) => line.includes("[QUOTA] Unreported model groups hidden") && line.includes("user@example.com=[argon]")), `/v1/logs must record unreported model groups: ${JSON.stringify(qLogs.lines)}`);
       } finally {
         await missingGroupServer.close();
+      }
+      // 1. Corrupt quota-notification-state.json self-heal + deduplicated route logging
+      {
+        const healRoot = path.join(stateRoot, "corrupt-notification-state");
+        const brokerSub = path.join(healRoot, "broker");
+        fs.mkdirSync(brokerSub, { recursive: true });
+        const corruptFile = path.join(brokerSub, "quota-notification-state.json");
+        fs.writeFileSync(corruptFile, Buffer.alloc(128, 0));
+        const healServer = await startTokenServer(broker, 0, {
+          stateRoot: healRoot,
+          autoSchedule: false,
+          tokenStatusReader: async () => ({
+            antigravityPercentage: 100,
+            taskRouting: "normal",
+            lastSync: new Date().toISOString(),
+            localComputeStatus: { status: "offline", modelName: "qwen3.8:27b", vramUsedMb: 0, vramTotalMb: 0, gpus: [] },
+          }),
+        });
+        try {
+          const r1 = await fetch(`http://127.0.0.1:${healServer.port}/v1/notifications/quota-refill`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+          const r2 = await fetch(`http://127.0.0.1:${healServer.port}/v1/notifications/quota-refill`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+          assert.strictEqual(r1.status, 200, "first quota-refill after corruption must self-heal and succeed");
+          assert.strictEqual(r2.status, 200, "second quota-refill must succeed cleanly");
+          const backups = fs.readdirSync(brokerSub).filter((f) => f.startsWith("quota-notification-state.json.corrupt-") && f.endsWith(".bak"));
+          assert.strictEqual(backups.length, 1, "corrupt state file must be quarantined to one .bak file");
+          const healed = JSON.parse(fs.readFileSync(corruptFile, "utf8"));
+          assert.ok(healed && typeof healed.previous === "object" && Array.isArray(healed.notifiedIds), "quota-notification-state.json must contain valid JSON after self-heal");
+          const healLogs = await fetch(`http://127.0.0.1:${healServer.port}/v1/logs?lines=30`).then((r) => r.json());
+          assert.strictEqual(healLogs.lines.filter((l) => l.includes("Quarantined corrupt quota notification state")).length, 1, "must log quarantine once");
+          assert.strictEqual(healLogs.lines.filter((l) => l.includes("Route error POST /v1/notifications/quota-refill")).length, 0, "must not spam Route error for corrupt state");
+        } finally {
+          await healServer.close();
+        }
+      }
+      // 2. Multi-account opus prewarm isolation (secondary 100% dormant account must NOT inherit primary quotaPools reset timer)
+      {
+        const opusIsoRoot = path.join(stateRoot, "opus-iso-prewarm");
+        const primaryReset = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+        let dispatchedArgs = null;
+        const opusIsoServer = await startTokenServer(broker, 0, {
+          stateRoot: opusIsoRoot,
+          autoSchedule: false,
+          prewarmDispatcher: async (target, model, _root, account) => {
+            dispatchedArgs = { target, model, account };
+            return { spawned: true, cancelledEarly: true, durationMs: 25 };
+          },
+          tokenStatusReader: async () => ({
+            activeIdeAccountEmail: "primary@example.com",
+            accounts: {
+              "primary@example.com": {
+                email: "primary@example.com",
+                isIdeActive: true,
+                opusPercentage: 97.4,
+                opusResetTime: primaryReset,
+                opusWeeklyPercentage: 98.7,
+                opusWeeklyResetTime: new Date(Date.now() + 165 * 3600 * 1000).toISOString(),
+              },
+              "secondary@example.com": {
+                email: "secondary@example.com",
+                isAgy2Active: true,
+                opusPercentage: 100,
+                opusWeeklyPercentage: 100,
+              },
+            },
+            opusPercentage: 97.4,
+            opusResetTime: primaryReset,
+            quotaPools: [
+              { id: "opus.default", provider: "anthropic", remainingPercentage: 97.4, resetTime: primaryReset, measuredAt: new Date().toISOString(), windowDurationMins: 300 },
+            ],
+            taskRouting: "normal",
+            lastSync: new Date().toISOString(),
+            localComputeStatus: { status: "offline", modelName: "qwen3.8:27b", vramUsedMb: 0, vramTotalMb: 0, gpus: [] },
+          }),
+        });
+        try {
+          const opusRes = await fetch(`http://127.0.0.1:${opusIsoServer.port}/v1/tokens/prewarm`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "opus", window: "5h", account: "secondary@example.com", manual: true, idempotencyKey: "opus-iso-secondary-5h" }),
+          }).then((r) => r.json());
+          assert.strictEqual(opusRes.status, "dispatched", `secondary 100% opus must dispatch instead of inheriting primary reset timer: ${JSON.stringify(opusRes)}`);
+          assert.deepStrictEqual(dispatchedArgs?.account, "secondary@example.com");
+          assert.strictEqual(dispatchedArgs?.target, "opus");
+        } finally {
+          await opusIsoServer.close();
+        }
+      }
+      // 3. Static credential isolation guard (never overwrite global gemini:antigravity target)
+      {
+        const agyClientSrc = fs.readFileSync(path.join(__dirname, "..", "src", "AgyQuotaClient.ts"), "utf8");
+        assert.ok(!agyClientSrc.includes("writeCredential('gemini:antigravity',") && !agyClientSrc.includes('writeCredential("gemini:antigravity",'), "AgyQuotaClient.ts must never overwrite global gemini:antigravity target");
+        const serverSrc = fs.readFileSync(path.join(__dirname, "..", "src", "broker", "server.ts"), "utf8");
+        assert.ok(serverSrc.includes("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "server.ts must isolate agy CLI prewarm via AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+        assert.ok(!serverSrc.includes("switchAgyAccount("), "server.ts must not mutate global credentials via switchAgyAccount");
       }
     } finally {
       if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = savedLocalAppData;

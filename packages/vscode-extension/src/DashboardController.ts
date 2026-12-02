@@ -54,7 +54,7 @@ export class DashboardController implements vscode.Disposable {
   private readonly runStore = new RunStore();
   private readonly tokenManager = new TokenManager();
   private readonly paths: WorkspacePaths;
-  private readonly brokerState: BrokerDashboardState = { workspaceName: "Current workspace", tasks: [], approvals: [], loading: true };
+  private readonly brokerState: BrokerDashboardState = { workspaceName: "Current workspace", tasks: [], approvals: [], aiOpsSessions: [], loading: true };
   private readonly brokerTasks = new Map<string, TaskEnvelope>();
   private readonly brokerApprovals = new Map<string, ApprovalRequest>();
   private refreshTimer?: ReturnType<typeof setTimeout>;
@@ -193,6 +193,9 @@ export class DashboardController implements vscode.Disposable {
       case "refreshBroker":
         await this.refreshBrokerControls();
         return;
+      case "aiOpsManage":
+        await this.manageAiOps(message.action, message.endpoint);
+        return;
       case "createBrokerTask":
         await this.createBrokerTask(message.title, message.goal, message.originProvider, message.tags, message.recommendedProvider, message.rawInput);
         return;
@@ -246,6 +249,41 @@ export class DashboardController implements vscode.Disposable {
     }
   }
 
+  private async manageAiOps(action: "status" | "register" | "start" | "pause" | "resume" | "remove" | "configure", endpoint?: string): Promise<void> {
+    if (process.platform !== "win32") {
+      this.brokerState.aiOpsManagerMessage = "AI Ops task management is available on Windows only.";
+      this.postBrokerState();
+      return;
+    }
+    const allowed = new Set(["status", "register", "start", "pause", "resume", "remove", "configure"]);
+    if (!allowed.has(action)) return;
+    if (action === "remove") {
+      const answer = await vscode.window.showWarningMessage("Remove the AI Ops scheduled task and unchanged program files? Session and review state will be preserved.", { modal: true }, "Remove");
+      if (answer !== "Remove") return;
+    }
+    const script = path.join(this.context.extensionPath, "assets", "ai-ops", "manage.ps1");
+    const args = action === "register"
+      ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", "$callerSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $argLine='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"'+$env:AI_OPS_MANAGER_SCRIPT+'\" -Action register -InstallUserSid '+$callerSid; $p=Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argLine; @{ok=($p.ExitCode -eq 0);taskState='registered';message='Registered for the next user logon.'} | ConvertTo-Json -Compress; exit $p.ExitCode"]
+      : ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script, "-Action", action];
+    if (action === "configure") args.push("-Endpoint", endpoint || "");
+    this.brokerState.aiOpsManagerMessage = `${action}…`;
+    this.postBrokerState();
+    cp.execFile("powershell.exe", args, { windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024, env: { ...process.env, AI_OPS_MANAGER_SCRIPT: script } }, (error, stdout, stderr) => {
+      if (error) {
+        this.brokerState.aiOpsManagerMessage = (stderr || error.message).slice(0, 500);
+      } else {
+        try {
+          const result = JSON.parse(stdout.trim());
+          this.brokerState.aiOpsTaskState = String(result.taskState || "unknown");
+          this.brokerState.aiOpsManagerMessage = String(result.message || "AI Ops action completed.");
+        } catch {
+          this.brokerState.aiOpsManagerMessage = "AI Ops returned an unreadable status.";
+        }
+      }
+      this.postBrokerState();
+    });
+  }
+
   private brokerScope(): WorkspaceScope {
     const folder = this.paths.primaryFolder;
     if (!folder) throw new Error("Open a workspace before using broker tasks.");
@@ -272,9 +310,10 @@ export class DashboardController implements vscode.Disposable {
       const scope = this.brokerScope();
       this.brokerState.workspaceName = this.paths.workspaceName;
       const client = this.getBrokerClient();
-      const [taskResult, approvalResult] = await Promise.all([
+      const [taskResult, approvalResult, aiOpsResult] = await Promise.all([
         client.listTasks(scope),
         client.listApprovals(scope),
+        client.listAiOpsSessions(scope).catch((error) => ({ ok: false, sessions: [], errors: [this.errorMessage(error)] })),
       ]);
       if (this.disposed) {
         return;
@@ -284,6 +323,8 @@ export class DashboardController implements vscode.Disposable {
       }
       this.brokerState.tasks = taskResult.tasks;
       this.brokerState.approvals = approvalResult.approvals;
+      this.brokerState.aiOpsSessions = aiOpsResult.ok ? aiOpsResult.sessions : [];
+      this.brokerState.aiOpsError = aiOpsResult.ok ? undefined : aiOpsResult.errors?.[0];
       this.brokerTasks.clear();
       this.brokerApprovals.clear();
       for (const task of taskResult.tasks) this.brokerTasks.set(task.id, task);

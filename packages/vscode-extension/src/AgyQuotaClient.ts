@@ -430,6 +430,7 @@ export class AgyQuotaClient {
       const keepBytes = 256 * 1024;
       const stat = fs.statSync(logPath);
       if (stat.size > maxBytes) {
+        let trimmed: string;
         const fd = fs.openSync(logPath, 'r');
         try {
           const readLen = Math.min(keepBytes, stat.size);
@@ -437,13 +438,13 @@ export class AgyQuotaClient {
           fs.readSync(fd, buf, 0, readLen, stat.size - readLen);
           const text = buf.toString('utf8');
           const firstNl = text.indexOf('\n');
-          const trimmed = firstNl >= 0 ? text.slice(firstNl + 1) : text;
-          const tmp = `${logPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-          fs.writeFileSync(tmp, trimmed, 'utf8');
-          fs.renameSync(tmp, logPath);
+          trimmed = firstNl >= 0 ? text.slice(firstNl + 1) : text;
         } finally {
           fs.closeSync(fd);
         }
+        const tmp = `${logPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        fs.writeFileSync(tmp, trimmed, 'utf8');
+        fs.renameSync(tmp, logPath);
       }
     } catch {
       // diagnostics must never affect quota collection
@@ -497,7 +498,6 @@ export class AgyQuotaClient {
       Object.entries(allCreds.accounts).map(async ([email, credData]) => {
         const isIdeActive = Boolean(activeIdeAccount && email.toLowerCase() === activeIdeAccount.toLowerCase());
         const isAgy2Active = Boolean(activeAgy2Account && email.toLowerCase() === activeAgy2Account.toLowerCase());
-        const isDefaultTargetOwner = Boolean(allCreds.defaultTargetEmail && email.toLowerCase() === allCreds.defaultTargetEmail.toLowerCase());
         let token: QuotaToken | undefined;
 
         try {
@@ -518,9 +518,6 @@ export class AgyQuotaClient {
               } else if (rawToken.refresh_token) {
                 token = await this.refreshAccessToken(rawToken.refresh_token, agyPath);
                 await this.writeCredential(`gemini:antigravity:${email}`, email, token.access_token, rawToken.refresh_token);
-                if (isDefaultTargetOwner) {
-                  await this.writeCredential('gemini:antigravity', email, token.access_token, rawToken.refresh_token);
-                }
               }
             }
             if (token) {
@@ -569,9 +566,6 @@ export class AgyQuotaClient {
                 AgyQuotaClient.inMemoryCachedTokens.set(email, { token: fresh, credentialKey: newKey });
 
                 await this.writeCredential(`gemini:antigravity:${email}`, email, fresh.access_token, rawTokenRef.refresh_token);
-                if (isDefaultTargetOwner) {
-                  await this.writeCredential('gemini:antigravity', email, fresh.access_token, rawTokenRef.refresh_token);
-                }
 
                 return await this.requestJson(url, {
                   method: 'POST',
@@ -810,7 +804,6 @@ export class AgyQuotaClient {
     else {
       token = await this.refreshAccessToken(credential.token.refresh_token, agyPath);
       if (credential.id_token_email) {
-        await this.writeCredential('gemini:antigravity', credential.id_token_email, token.access_token, credential.token.refresh_token);
         await this.writeCredential(`gemini:antigravity:${credential.id_token_email}`, credential.id_token_email, token.access_token, credential.token.refresh_token);
       }
     }
@@ -840,7 +833,6 @@ export class AgyQuotaClient {
           token = fresh;
           headers.Authorization = `Bearer ${fresh.access_token}`;
           if (credential.id_token_email) {
-            await this.writeCredential('gemini:antigravity', credential.id_token_email, fresh.access_token, credential.token.refresh_token);
             await this.writeCredential(`gemini:antigravity:${credential.id_token_email}`, credential.id_token_email, fresh.access_token, credential.token.refresh_token);
           }
           return await this.requestJson(url, {

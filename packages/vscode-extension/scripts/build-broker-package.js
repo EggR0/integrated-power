@@ -1,7 +1,24 @@
 const path = require("path");
+const fs = require("fs");
 const esbuild = require("esbuild");
 
 const extensionRoot = path.resolve(__dirname, "..");
+const workspaceRoot = path.resolve(extensionRoot, "..", "..");
+
+// The shared package builder runs for both the VSIX and desktop distributions.
+// Keep AI Ops beside the canonical reader and PowerShell authorities in assets.
+const aiOpsSource = path.join(workspaceRoot, "tools", "ai-ops");
+const aiOpsTarget = path.join(extensionRoot, "assets", "ai-ops");
+const aiOpsFiles = [
+  "config.json", "daemon.py", "parsers.py", "qwen_judge.py", "writer.py",
+  "install.ps1", "uninstall.ps1", "manage.ps1",
+];
+fs.mkdirSync(aiOpsTarget, { recursive: true });
+for (const file of aiOpsFiles) {
+  const source = path.join(aiOpsSource, file);
+  if (!fs.existsSync(source)) throw new Error(`Missing AI Ops package source: ${source}`);
+  fs.copyFileSync(source, path.join(aiOpsTarget, file));
+}
 
 const brokerRoot = path.join(extensionRoot, "out", "broker");
 

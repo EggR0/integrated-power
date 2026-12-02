@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.15.0] - 2026-12-03
+
+### Added & Changed
+
+- **Control Center & IDE UI Overhaul + AI Ops Native Session Monitor (`tools/ai-ops`, `packages/control-center`, `packages/vscode-extension`)**:
+  - Redesigned Control Center & IDE token/task UI with AI Ops native session monitoring across Antigravity, Codex, and Hermes, exposing sanitized session/review summaries, reviewed-outcome cards at the top of Tokens, active/history task filters, and native host lifecycle controls (`status`/`register`/`start`/`pause`/`resume`/`configure`/`remove`).
+- **Hub Remote Qwen Triage & Automatic Local/Codex Routing (`packages/shared/hub`, `packages/vscode-extension/src/broker/`)**:
+  - Added Hub new-todo judgment via explicitly opted-in remote Qwen transport (`test-hub-llm-transport.js`) and automatic broker model selection across verified local LLM models and explicitly authorized Codex candidates.
+
+### Fixed & Hardened
+
+- **Active-Countdown `99.99%` Display Capping (`packages/shared/quota/format.ts`, `metric.ts`, UIs)**:
+  - Added `isResetCountdownActive` and `TokenMetric.isActiveCountdown` so any quota window whose reset timer is actively ticking down caps display at `99.99%` / `99.9%` / `99%` even when the provider API returns exact `100`.
+- **Isolated File-Token Pre-warm & Multi-Account Opus Isolation (`src/broker/server.ts`, `src/AgyQuotaClient.ts`, `read-all-credentials.ps1`)**:
+  - Eliminated global `gemini:antigravity` credential overwrites during pre-warm and token refreshes by running `agy.exe` pre-warm inside an isolated temporary home with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and removed primary-account `quotaPools` fallback leakage so dormant 100% secondary Opus accounts dispatch independently.
+- **Broker Self-Heal, Bounded Logs & Windowless Startup (`src/broker/server.ts`, `src/AgyQuotaClient.ts`, `ensure-broker.ps1`)**:
+  - Self-healed corrupt `quota-notification-state.json` (one-time `.corrupt-*.bak` quarantine + `fsync` writes + 60s route-error deduplication), fixed Windows `fd` close-before-rename log trimming (`broker.log` & `quota_discrepancy.log`), cached `brokerVersion()` at startup, raised `agy.exe` pre-warm timeout to `60s`, and switched `ensure-broker.ps1` to windowless `ProcessStartInfo` (`CreateNoWindow`).
+
 ## [0.14.2] - 2026-11-26
 
 ### Fixed & Hardened

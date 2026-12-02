@@ -332,6 +332,67 @@
     }
     section.appendChild(taskList);
 
+    const aiOpsList = element("section", "broker-ai-ops");
+    aiOpsList.setAttribute("aria-labelledby", "broker-ai-ops-title");
+    aiOpsList.appendChild(element("h3", "broker-subtitle", "AI Ops native sessions"));
+    aiOpsList.setAttribute("role", "region");
+    const manager = element("div", "broker-ai-ops-manager");
+    const endpoint = element("input", "broker-input");
+    endpoint.type = "url";
+    endpoint.maxLength = 500;
+    endpoint.placeholder = "Qwen endpoint (leave blank until configured)";
+    endpoint.setAttribute("aria-label", "AI Ops Qwen endpoint");
+    manager.appendChild(endpoint);
+    const managerActions = element("div", "broker-ai-ops-actions");
+    for (const [action, label, title] of [
+      ["status", "Status", "Refresh AI Ops task status"],
+      ["register", "Register", "Register / update AI Ops scheduled task"],
+      ["start", "Start", "Start AI Ops task"],
+      ["pause", "Pause", "Pause AI Ops task"],
+      ["resume", "Resume", "Resume AI Ops task"],
+      ["configure", "Save", "Save Qwen endpoint"],
+      ["remove", "Remove", "Remove AI Ops scheduled task"],
+    ]) {
+      const actionButton = button(label, () => {
+        if (action === "remove" && !global.confirm("Remove the AI Ops scheduled task and unchanged files? Session/review state is preserved.")) return;
+        send({ type: "aiOpsManage", action, endpoint: action === "configure" ? endpoint.value : undefined });
+      }, false);
+      actionButton.title = title;
+      managerActions.appendChild(actionButton);
+    }
+    manager.appendChild(managerActions);
+    manager.appendChild(element("p", "broker-muted", [state.aiOpsTaskState, state.aiOpsManagerMessage].filter(Boolean).join(": ") || "D:\\Workspace\\ai-ops"));
+    aiOpsList.appendChild(manager);
+    const aiOpsSessions = Array.isArray(state.aiOpsSessions) ? state.aiOpsSessions : [];
+    if (state.aiOpsError) aiOpsList.appendChild(element("p", "broker-muted", `AI Ops status unavailable: ${state.aiOpsError}`));
+    if (!aiOpsSessions.length && !state.aiOpsError) aiOpsList.appendChild(element("p", "broker-muted", "No native AI sessions in this workspace."));
+    const reviewLabels = {
+      termination_unconfirmed: "종료 미확인",
+      terminal_time_unknown: "종료 시각 미확인",
+      waiting_terminal_grace: "종료 확인 · 감사 대기",
+      review_pending: "감사 대기열",
+      reviewed: "감사 완료",
+      broker_running: "Broker 작업 실행 중",
+      broker_approval_waiting: "Broker 승인 대기",
+      broker_not_terminal: "Broker 종료 대기",
+      broker_terminal_awaiting_audit: "Broker 종료 · 감사 대기",
+      requires_fresh_terminal: "종료 증거 필요",
+    };
+    for (const session of aiOpsSessions) {
+      const card = element("article", "broker-card broker-ai-ops-card");
+      card.appendChild(element("strong", "broker-ai-ops-tool", session.tool || session.provider || "AI session"));
+      card.appendChild(element("p", "broker-ai-ops-status", reviewLabels[session.audit_status] || session.audit_status || "상태 미확인"));
+      if (session.model) card.appendChild(element("p", "broker-muted", `Model: ${Array.isArray(session.model) ? session.model.join(", ") : session.model}`));
+      if (session.project_name) card.appendChild(element("p", "broker-muted", `Project: ${session.project_name}`));
+      if (session.last_activity_at) card.appendChild(element("p", "broker-muted", `Last activity: ${session.last_activity_at}`));
+      if (session.linked_task_id) card.appendChild(element("p", "broker-muted", `Linked task: ${session.linked_task_id} · ${session.linked_task_status || "unknown"}`));
+      const summary = session.review_summary;
+      if (summary?.has_mistake && summary.mistake) card.appendChild(element("p", "broker-ai-ops-summary", summary.mistake));
+      if (summary?.prevention) card.appendChild(element("p", "broker-muted", `Prevention: ${summary.prevention}`));
+      aiOpsList.appendChild(card);
+    }
+    section.appendChild(aiOpsList);
+
     const approvalList = element("div", "broker-approvals");
     approvalList.appendChild(element("h3", "broker-subtitle", "Approvals"));
     const approvals = Array.isArray(state.approvals) ? state.approvals : [];

@@ -23,7 +23,7 @@ try {
     const mainRs = fs.readFileSync(path.join(controlCenterRoot, "src-tauri", "src", "main.rs"), "utf8");
     const windowConfig = (tauri.app?.windows ?? tauri.tauri?.windows)?.find((window) => !window.label || window.label === "main");
     assert(html.includes("main-agent-select"), "HTML is missing the main-agent selector.");
-    assert(html.includes("log-button"), "HTML is missing the broker log button.");
+    assert(html.includes("log-button") || html.includes("nav-settings"), "HTML is missing the broker navigation/log control.");
     assert(!/\binnerHTML\s*=/.test(html), "HTML contains an inline innerHTML assignment.");
     // 2026-09-02 requirement change: the main window now shows on the OS
     // taskbar / Dock / panel by default (skipTaskbar:false) so it "sticks to the

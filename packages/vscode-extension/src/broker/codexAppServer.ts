@@ -4,6 +4,7 @@ import * as path from "path";
 import { ChildProcess, ChildProcessWithoutNullStreams, spawn } from "child_process";
 import * as readline from "readline";
 import { AgentCapability, AgentAdapter, AgentStateKind, ProviderId, TaskEnvelope } from "./protocol";
+import type { CodexCatalogModel } from "./router";
 import { findExecutableOnPath } from "./executable";
 
 type JsonRpcMessage = {
@@ -81,7 +82,11 @@ export class CodexAppServerAdapter implements AgentAdapter {
     // Conversation resume is intentionally scoped to explicit task linkage.
   }
 
-  public async submit(task: TaskEnvelope, prompt: string): Promise<{ text: string; provider: ProviderId }> {
+  public async submit(task: TaskEnvelope, prompt: string, options?: { model?: string }): Promise<{ text: string; provider: ProviderId; model?: string }> {
+    const requestedModel = options?.model?.trim();
+    if (requestedModel && !listCodexCatalogModels().some((candidate) => candidate.slug === requestedModel)) {
+      throw new Error(`Requested Codex model is not present in the current model catalog: ${requestedModel}`);
+    }
     const candidates = this.executable ? [this.executable] : process.env.INTEGRATED_POWER_CODEX_EXE ? [process.env.INTEGRATED_POWER_CODEX_EXE] : await findCodexCandidates();
     const executable = await firstCallable(candidates);
     if (!executable) throw new Error(candidates.length ? "Codex executable was found but could not be launched by this process; app-server remains disabled." : "Codex CLI is unavailable for app-server stdio.");
@@ -106,6 +111,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
       client.notify("initialized", {});
       const thread = await client.request("thread/start", {
         cwd: task.workspacePath,
+        ...(requestedModel ? { model: requestedModel } : {}),
         approvalPolicy: "never",
         sandbox: "workspaceWrite",
         serviceName: "integrated_power",
@@ -116,12 +122,13 @@ export class CodexAppServerAdapter implements AgentAdapter {
       const turn = await client.request("turn/start", {
         threadId,
         cwd: task.workspacePath,
+        ...(requestedModel ? { model: requestedModel } : {}),
         input: [{ type: "text", text: prompt }],
       });
       const turnId = turn?.turn?.id;
       if (typeof turnId === "string") this.running.set(task.id, { process: child, client, threadId, turnId });
       const text = await client.collectTurn(threadId, turnId);
-      return { provider: this.provider, text };
+      return { provider: this.provider, text, model: requestedModel };
     } finally {
       clearTimeout(timeout);
       this.running.delete(task.id);
@@ -318,6 +325,25 @@ export interface CodexModelResolution {
   model: string;
   reasoningEffort: string;
   source: "cache" | "fallback";
+}
+
+/** Read only the existing Codex catalog; automatic routing requires explicit context metadata. */
+export function listCodexCatalogModels(customCachePath?: string): CodexCatalogModel[] {
+  try {
+    const cachePath = customCachePath || path.join(os.homedir(), ".codex", "models_cache.json");
+    const data = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { models?: unknown };
+    if (!Array.isArray(data.models)) return [];
+    return data.models.flatMap((value: any) => {
+      if (!value || typeof value.slug !== "string" || !Number.isSafeInteger(value.context_window) || value.context_window <= 0) return [];
+      return [{
+        slug: value.slug,
+        context_window: value.context_window,
+        supported_reasoning_levels: Array.isArray(value.supported_reasoning_levels) ? value.supported_reasoning_levels : undefined,
+      }];
+    });
+  } catch {
+    return [];
+  }
 }
 
 export function resolveLowestCodexModelFromList(models: any[]): CodexModelResolution | undefined {

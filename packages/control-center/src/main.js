@@ -6,6 +6,7 @@ import {
   buildTokenMetric,
   absoluteTokenText,
   formatQuotaPercentage,
+  isResetCountdownActive,
   buildGaugeTickGradient,
   calculateCapacitySummary,
   localServerBadge,
@@ -21,7 +22,7 @@ import {
   canTriggerPrewarm,
 } from "@shared/quota";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isTauri } from "@tauri-apps/api/core";
+import { isTauri, invoke } from "@tauri-apps/api/core";
 import { classifyCollectionResponse } from "./api-read-state.mjs";
 import {
   renderEcosystemMatrixHtml,
@@ -40,7 +41,7 @@ const API = "http://127.0.0.1:" + BROKER_PORT;
 // ?broker= override in dev) so the label never lies about which process is up.
 {
   const _footer = document.getElementById("broker-footer");
-  if (_footer) _footer.textContent = `v0.14.2 · loopback ${BROKER_PORT}`;
+  if (_footer) _footer.textContent = `v0.15.0 · loopback ${BROKER_PORT}`;
   // Every endpoint label in the settings tab reflects the actual broker port
   // (BROKER_PORT), so dev ?broker=<port> runs never show a stale 37241 URL.
   const _setEndpoint = (id, value) => {
@@ -97,6 +98,10 @@ const state = {
   capabilities: [],
   tasks: [],
   approvals: [],
+  aiOpsSessions: [],
+  aiOpsError: "",
+  aiOpsRecentSessions: [],
+  aiOpsRecentError: "",
   tokenStatus: null,
   previousTokenStatus: null,
   lastFullNotified: false,
@@ -111,7 +116,7 @@ const state = {
   lastSyncAt: null,
   tokenStatusError: "",
   activeTab: "tokens", // DEFAULT ACTIVE TAB
-  taskFilter: "active", // "active" (pending, running) | "completed" (completed, failed, cancelled)
+  taskFilter: "active", // AI Ops reviewed vs all other statuses; task completed vs non-terminal records.
   activeClarificationTodoId: null,
   // External (user-registered) providers: { id, name, baseUrl, quotaUrl?, apiKey?, defaultModel?, discoverModels, pollMs, enabled }[]
   externalProviders: [],
@@ -215,9 +220,9 @@ function applyTheme(themeName) {
   const footerTheme = $("footer-version-theme");
   if (footerTheme) {
     const themeLabels = {
-      titanium: "Integrated Power v0.14.2 · Smoked Titanium Liquid Glass",
-      pearl: "Integrated Power v0.14.2 · Pearl White Liquid Glass",
-      cashmere: "Integrated Power v0.14.2 · Warm Cashmere Stone",
+      titanium: "Integrated Power v0.15.0 · Smoked Titanium Liquid Glass",
+      pearl: "Integrated Power v0.15.0 · Pearl White Liquid Glass",
+      cashmere: "Integrated Power v0.15.0 · Warm Cashmere Stone",
     };
     footerTheme.textContent = themeLabels[chosen] || themeLabels.titanium;
   }
@@ -300,7 +305,6 @@ function applyQuotaSettingsEnvelope(envelope) {
   localStorage.setItem("ip_poll_interval", String(state.pollInterval));
   localStorage.setItem("ip_notify_full_tokens", String(state.notifyOnFullTokens));
   if ($("setting-poll-interval-select")) $("setting-poll-interval-select").value = String(state.pollInterval);
-  if ($("token-notify-quick-toggle")) $("token-notify-quick-toggle").checked = state.notifyOnFullTokens;
   if ($("setting-token-notify-toggle")) $("setting-token-notify-toggle").checked = state.notifyOnFullTokens;
   if (pollTimer && pollTimerInterval !== state.pollInterval) {
     clearInterval(pollTimer);
@@ -450,29 +454,63 @@ function checkTokenFullNotification(previous, current) {
   }
 }
 
+function resolveLegacyTabTarget(value) {
+  const normalized = String(value || "tokens").trim().toLowerCase().replace(/^#/, "").replace(/^view-/, "");
+  const routes = {
+    tokens: { view: "tokens" },
+    home: { view: "tokens" },
+    tasks: { view: "tokens", anchor: "workspace-tasks" },
+    "workspace-tasks": { view: "tokens", anchor: "workspace-tasks" },
+    agents: { view: "settings", anchor: "settings-agents" },
+    "settings-agents": { view: "settings", anchor: "settings-agents" },
+    logs: { view: "settings", anchor: "settings-logs" },
+    "settings-logs": { view: "settings", anchor: "settings-logs" },
+    connections: { view: "settings", anchor: "settings-connections" },
+    "settings-connections": { view: "settings", anchor: "settings-connections" },
+    settings: { view: "settings" },
+  };
+  return Object.hasOwn(routes, normalized) ? routes[normalized] : routes.tokens;
+}
+
+function initialTabTarget() {
+  return new URLSearchParams(location.search).get("tab") || location.hash || "tokens";
+}
+
+function logsSectionActive() {
+  return state.activeTab === "settings" && $("settings-logs")?.open === true;
+}
+
 function switchTab(targetTab) {
-  state.activeTab = targetTab;
+  const route = resolveLegacyTabTarget(targetTab);
+  const view = route.view;
+  state.activeTab = view;
+  if (view !== "settings") setTokenCardEditing(false);
   document.querySelectorAll(".nav-link").forEach((link) => {
-    link.classList.toggle("active", link.dataset.section === targetTab);
+    link.classList.toggle("active", link.dataset.section === view);
   });
   document.querySelectorAll(".view-section").forEach((sec) => {
-    sec.classList.toggle("active", sec.id === `view-${targetTab}`);
+    sec.classList.toggle("active", sec.id === `view-${view}`);
   });
 
   const titles = {
-    tokens: { eyebrow: "AI 쿼터 및 토큰 실시간 관제", title: "AI 모델 쿼터 현황 및 리셋 주기" },
-    home: { eyebrow: "통합 관제 센터", title: "PC 상태와 AI 작업을 한곳에서" },
-    agents: { eyebrow: "에이전트 관리", title: "연결된 AI 에이전트 현황 및 진단" },
-    tasks: { eyebrow: "작업 및 승인", title: "멀티 에이전트 작업 위임 및 승인 관리" },
-    logs: { eyebrow: "실시간 진단", title: "Integrated Power 브로커 로그" },
-    settings: { eyebrow: "환경 설정", title: "네트워크, 시작 프로그램 및 알림 설정" },
+    tokens: { eyebrow: "남은 쿼터", title: "토큰·작업" },
+    settings: { eyebrow: route.anchor === "settings-logs" ? "진단" : route.anchor === "settings-agents" ? "연결" : route.anchor === "settings-connections" ? "연결" : "환경", title: "설정" },
   };
-
-  const current = titles[targetTab] || titles.tokens;
+  const current = titles[view] || titles.tokens;
   if ($("page-eyebrow")) $("page-eyebrow").textContent = current.eyebrow;
   if ($("page-title")) $("page-title").textContent = current.title;
 
-  if (targetTab === "logs") void refreshLogs();
+  if (route.anchor) {
+    const anchor = $(route.anchor);
+    const details = anchor?.matches("details") ? anchor : anchor?.closest("details");
+    const wasOpen = details?.open === true;
+    if (details) details.open = true;
+    requestAnimationFrame(() => {
+      anchor?.focus({ preventScroll: true });
+      anchor?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    if (route.anchor === "settings-logs" && (wasOpen || !details)) void refreshLogs();
+  }
 }
 
 const gaugeTicksEnabled = () => localStorage.getItem("ip_gauge_ticks") !== "false";
@@ -507,10 +545,17 @@ function renderHomeActivityRings(ts) {
   setRing("ring-codex-fill", cCodex, codexPct);
   setRing("ring-argon-fill", cArgon, argonPct);
 
-  if ($("ring-metric-gemini")) $("ring-metric-gemini").textContent = hasGemini ? `${formatQuotaPercentage(geminiPct, 0)}%` : "미제공";
-  if ($("ring-metric-opus")) $("ring-metric-opus").textContent = hasOpus ? `${formatQuotaPercentage(opusPct, 0)}%` : "미제공";
-  if ($("ring-metric-codex")) $("ring-metric-codex").textContent = hasCodex ? `${formatQuotaPercentage(codexPct, 0)}%` : "미제공";
-  if ($("ring-metric-argon")) $("ring-metric-argon").textContent = hasArgon ? `${formatQuotaPercentage(argonPct, 0)}%` : "미제공";
+  const geminiActive = isResetCountdownActive("5Hours", ts.antigravityResetTime);
+  const opusActive = isResetCountdownActive("5Hours", ts.opusResetTime);
+  const codexActive = isResetCountdownActive("5Hours", ts.codexResetTime);
+  const argonActive = typeof ts.argonPercentage === "number"
+    ? isResetCountdownActive("5Hours", ts.argonResetTime)
+    : isResetCountdownActive("Weekly", ts.argonWeeklyResetTime);
+
+  if ($("ring-metric-gemini")) $("ring-metric-gemini").textContent = hasGemini ? `${formatQuotaPercentage(geminiPct, 0, geminiActive)}%` : "미제공";
+  if ($("ring-metric-opus")) $("ring-metric-opus").textContent = hasOpus ? `${formatQuotaPercentage(opusPct, 0, opusActive)}%` : "미제공";
+  if ($("ring-metric-codex")) $("ring-metric-codex").textContent = hasCodex ? `${formatQuotaPercentage(codexPct, 0, codexActive)}%` : "미제공";
+  if ($("ring-metric-argon")) $("ring-metric-argon").textContent = hasArgon ? `${formatQuotaPercentage(argonPct, 0, argonActive)}%` : "미제공";
 
   const argonRow = $("ring-row-argon");
   const ringCenterStatus = $("ring-center-status");
@@ -523,7 +568,7 @@ function renderHomeActivityRings(ts) {
   if (hasArgon && argonPct <= 25) {
     if (argonRow) {
       argonRow.classList.add("alert");
-      if ($("ring-metric-argon")) $("ring-metric-argon").textContent = `${formatQuotaPercentage(argonPct, 0)}% (경고)`;
+      if ($("ring-metric-argon")) $("ring-metric-argon").textContent = `${formatQuotaPercentage(argonPct, 0, argonActive)}% (경고)`;
     }
     if (ringCenterStatus) {
       ringCenterStatus.textContent = "주의";
@@ -1041,7 +1086,7 @@ function updateAccountCardData(card, acc, ideEmail = "", agy2Email = "") {
         ? noDataText
         : m.isWeeklyExhausted
           ? "0.00% remaining (Weekly exhausted)"
-          : `${formatQuotaPercentage(m.percentage, 2)}% remaining`;
+          : `${formatQuotaPercentage(m.percentage, 2, m.isActiveCountdown)}% remaining`;
       valEl.title = m.tooltip || "";
     }
     const countdownEl = row.querySelector(".window-countdown");
@@ -1137,7 +1182,7 @@ function updateProviderMetrics(prefix, accTs, email, cardEl) {
         ? noDataText
         : m.isWeeklyExhausted
           ? "0.00% remaining (Weekly exhausted)"
-          : `${formatQuotaPercentage(m.percentage, 2)}% remaining`;
+          : `${formatQuotaPercentage(m.percentage, 2, m.isActiveCountdown)}% remaining`;
       label.title = m.tooltip || "";
     }
     const reset = $(`reset-${elId}`);
@@ -1286,7 +1331,7 @@ function renderTokens() {
         ? noDataText
         : m.isWeeklyExhausted
           ? "0.00% remaining (Weekly exhausted)"
-          : `${formatQuotaPercentage(m.percentage, 2)}% remaining`;
+          : `${formatQuotaPercentage(m.percentage, 2, m.isActiveCountdown)}% remaining`;
       label.title = m.tooltip || "";
     }
     const reset = $(`reset-${id}`);
@@ -1401,8 +1446,8 @@ function renderTokens() {
     if (summary) {
       const toneClass = `summary-${capacityTone(summary.lowest.percentage)}`;
       summaryEl.append(
-        node("span", `Best: ${summary.strongest.label} ${summary.strongest.percentage.toFixed(0)}%`, "summary-pill"),
-        node("span", `Lowest: ${summary.lowest.label} ${summary.lowest.percentage.toFixed(0)}%`, `summary-pill ${toneClass}`),
+        node("span", `남은 쿼터 최대: ${summary.strongest.label} ${summary.strongest.percentage.toFixed(0)}%`, "summary-pill"),
+        node("span", `남은 쿼터 최소: ${summary.lowest.label} ${summary.lowest.percentage.toFixed(0)}%`, `summary-pill ${toneClass}`),
       );
       summaryEl.style.display = "";
     } else {
@@ -1425,7 +1470,7 @@ function renderTokens() {
   const routing = ts.taskRouting || ts.recommendedTaskWeight || "unknown";
   const routingBadge = $("task-routing-badge");
   if (routingBadge) {
-    const cssClass = routing === "unknown" ? "" : routing === "critical" ? "restricted" : routing;
+    const cssClass = routing === "critical" ? "restricted" : routing;
     routingBadge.className = `task-routing-pill ${cssClass}`.trim();
     routingBadge.textContent = routingLabel[routing] || routing;
   }
@@ -1645,16 +1690,8 @@ function renderMainAgent() {
   if (actions) {
     actions.replaceChildren();
     if (selectedGroup.key === "chatgpt") {
-      actions.append(
-        button("📋 ChatGPT HTTP URL 복사", "button primary copy-chatgpt-mcp apple-tactile"),
-        button("📋 STDIO 경로 복사", "button secondary copy-chatgpt-stdio apple-tactile"),
-      );
-    } else if (selectedGroup.key === "claude") {
-      actions.append(
-        button("⚡ Claude Desktop 자동 등록", "button primary register-claude apple-tactile"),
-        button("📋 설정 JSON 복사", "button secondary copy-claude-mcp apple-tactile"),
-      );
-    } else {
+      actions.append(button("📋 STDIO 경로 복사", "button secondary copy-chatgpt-stdio apple-tactile"));
+    } else if (selectedGroup.key !== "claude") {
       const copyJsonButton = node("button", undefined, "button secondary copy-generic-mcp apple-tactile");
       copyJsonButton.type = "button";
       copyJsonButton.setAttribute("aria-label", "MCP 설정 JSON 복사");
@@ -1668,9 +1705,18 @@ function renderMainAgent() {
 function renderHomeStats() {
   const groups = brandGroups();
   const availableCount = groups.filter((g) => g.items.some((c) => c.available)).length;
+  const activeTaskCount = state.tasks.filter((task) => !["completed", "failed", "cancelled"].includes(task.status)).length;
+  const failedTaskCount = state.tasks.filter((task) => task.status === "failed").length;
+  const questionCount = state.hubTodos.filter((todo) => {
+    if (todo.status !== "needs_clarification" || !Array.isArray(todo.clarificationAnswers)) return false;
+    const answeredIds = new Set(todo.clarificationAnswers.filter((answer) => answer.answer?.trim()).map((answer) => answer.id));
+    return (todo.clarificationQuestions || []).some((question) => !question.answer?.trim() && !answeredIds.has(question.id));
+  }).length;
   if ($("stat-agents")) $("stat-agents").textContent = `${availableCount} / 5개`;
-  if ($("stat-tasks")) $("stat-tasks").textContent = `${state.tasks.length}건`;
+  if ($("stat-tasks")) $("stat-tasks").textContent = `${activeTaskCount}건`;
   if ($("stat-approvals")) $("stat-approvals").textContent = `${state.approvals.length}건`;
+  if ($("home-questions-count")) $("home-questions-count").textContent = `${questionCount}건`;
+  if ($("home-failed-count")) $("home-failed-count").textContent = `${failedTaskCount}건`;
 }
 
 function renderAgents() {
@@ -1693,16 +1739,6 @@ function renderAgents() {
     const desc = node("div", first.model ? `모델: ${first.model}` : safeText(first.reason, "공식 연결 경로"), "agent-card-meta");
     card.append(desc);
 
-    const act = node("div", undefined, "agent-quick-actions");
-    if (group.key === "chatgpt") {
-      act.append(button("📋 HTTP URL", "button secondary copy-chatgpt-mcp apple-tactile"));
-    } else if (group.key === "claude") {
-      act.append(button("⚡ 자동 등록", "button primary register-claude apple-tactile"));
-    } else {
-      const rep = brandRepresentative(group);
-      act.append(button("선택", "button secondary select-main-btn apple-tactile", { provider: rep.provider }));
-    }
-    card.append(act);
     target.append(card);
   }
 }
@@ -1718,12 +1754,14 @@ function renderTasks() {
     });
 
     if (!filteredTasks.length) {
-      taskTarget.append(node("div", state.taskFilter === "completed" ? "완료된 작업 기록이 없습니다." : "진행 중인 작업이 없습니다.", "empty-card"));
+      taskTarget.append(node("div", state.taskFilter === "completed" ? "완료된 작업 기록이 없습니다." : "완료되지 않은 작업이 없습니다.", "empty-card"));
     } else {
       for (const item of filteredTasks) {
         const itemCard = node("div", undefined, "card task-card liquid-card");
-        itemCard.append(node("strong", item.title || item.id));
-        itemCard.append(node("p", item.goal || ""));
+        const title = String(item.title || item.id || "").trim();
+        const goal = String(item.goal || "").trim();
+        itemCard.append(node("strong", title));
+        if (goal && goal !== title) itemCard.append(node("p", goal));
         const supervisor = item.originProvider
           ? (AGENT_BRAND_LABELS[AGENT_BRANDS[item.originProvider]] || item.originProvider)
           : "-";
@@ -1759,6 +1797,160 @@ function renderTasks() {
   }
 }
 
+function aiOpsPreview(session) {
+  const summary = session?.review_summary;
+  if (!summary) return "";
+  const knowledge = Array.isArray(summary.knowledge) ? summary.knowledge : [];
+  const candidates = summary.has_mistake
+    ? [summary.mistake, summary.prevention, ...knowledge, summary.task_type]
+    : [...knowledge, summary.prevention, summary.task_type];
+  return candidates.find((value) => typeof value === "string" && value.trim())?.trim() || "";
+}
+
+function aiOpsVerdict(session) {
+  const summary = session?.review_summary;
+  if (!summary) return "감리 정보 없음";
+  if (summary.has_mistake) return "문제 발견";
+  return summary.should_save ? "참고 사항 기록" : "특이 사항 없음";
+}
+
+function aiOpsDetails(session, openKeys) {
+  const details = node("details", undefined, "ai-ops-details");
+  details.dataset.aiOpsReviewKey = session.session_id;
+  details.open = openKeys.has(session.session_id);
+  details.append(node("summary", "상세 보기"));
+  const content = node("div", undefined, "ai-ops-details-content");
+  const summary = session.review_summary;
+  if (summary) {
+    if (summary.has_mistake && summary.mistake) content.append(node("p", `문제: ${summary.mistake}`, "ai-ops-detail-text"));
+    if (!summary.has_mistake) content.append(node("p", "문제 여부: 특이 사항 없음", "ai-ops-detail-text"));
+    if (summary.prevention) content.append(node("p", `예방: ${summary.prevention}`, "ai-ops-detail-text"));
+    const knowledge = Array.isArray(summary.knowledge) ? summary.knowledge : [];
+    knowledge.slice(0, 3).forEach((item, index) => content.append(node("p", `지식 ${index + 1}: ${item}`, "ai-ops-detail-text")));
+    if (summary.task_type) content.append(node("p", `작업 유형: ${summary.task_type}`, "ai-ops-detail-meta"));
+    if (summary.review_date) content.append(node("p", `감리 날짜: ${summary.review_date}`, "ai-ops-detail-meta"));
+  }
+  if (session.model) content.append(node("p", `작업 모델: ${Array.isArray(session.model) ? session.model.join(", ") : session.model}`, "ai-ops-detail-meta"));
+  if (session.native_id) content.append(node("p", `세션 ID: ${session.native_id}`, "ai-ops-detail-meta"));
+  if (session.linked_task_id) content.append(node("p", `연결 작업: ${session.linked_task_id} · ${session.linked_task_status || "상태 미확인"}`, "ai-ops-detail-meta"));
+  if (!content.childElementCount) content.append(node("p", "표시할 추가 내용이 없습니다.", "ai-ops-detail-meta"));
+  details.append(content);
+  return details;
+}
+
+function renderAiOpsRecentResults(allSessions) {
+  const target = $("ai-ops-recent-results");
+  const count = $("ai-ops-recent-count");
+  if (!target) return;
+  const openKeys = new Set([...target.querySelectorAll("details[data-ai-ops-review-key]")].filter((item) => item.open).map((item) => item.dataset.aiOpsReviewKey));
+  const reviewed = allSessions.filter((session) => session.audit_status === "reviewed")
+    .sort((a, b) => {
+      const dateA = Date.parse(a.review_summary?.review_date || a.last_activity_at || a.started_at || "") || 0;
+      const dateB = Date.parse(b.review_summary?.review_date || b.last_activity_at || b.started_at || "") || 0;
+      const activityA = Date.parse(a.last_activity_at || a.started_at || "") || 0;
+      const activityB = Date.parse(b.last_activity_at || b.started_at || "") || 0;
+      return dateB - dateA || activityB - activityA;
+    }).slice(0, 3);
+  if (count) count.textContent = `검토 결과 ${reviewed.length}건`;
+  const renderKey = JSON.stringify({ error: state.aiOpsRecentError, reviewed: reviewed.map((session) => ({
+    session_id: session.session_id, tool: session.tool, project_name: session.project_name,
+    model: session.model, review_summary: session.review_summary,
+  })) });
+  if (target.dataset.renderKey === renderKey) return;
+  target.dataset.renderKey = renderKey;
+  target.replaceChildren();
+  if (state.aiOpsRecentError) {
+    target.append(node("p", `전체 워크스페이스 감리 결과를 불러오지 못했습니다. ${state.aiOpsRecentError}`, "ai-ops-recent-empty api-read-state"));
+    return;
+  }
+  if (!reviewed.length) {
+    target.append(node("p", "아직 저장된 감리 결과가 없습니다.", "ai-ops-recent-empty muted"));
+    return;
+  }
+  for (const session of reviewed) {
+    const item = node("article", undefined, "ai-ops-recent-item");
+    const heading = node("div", undefined, "ai-ops-recent-item-heading");
+    heading.append(node("strong", session.project_name || session.tool || "AI session", "ai-ops-recent-project"));
+    heading.append(node("span", aiOpsVerdict(session), `ai-ops-verdict ${session.review_summary?.has_mistake ? "has-issue" : "no-issue"}`));
+    item.append(heading);
+    if (session.project_name && session.tool) item.append(node("p", session.tool, "ai-ops-recent-tool muted"));
+    const preview = aiOpsPreview(session);
+    if (preview) item.append(node("p", preview, "ai-ops-recent-preview"));
+    else if (!session.review_summary?.has_mistake) item.append(node("p", "특이 사항 없음", "ai-ops-recent-preview"));
+    item.append(aiOpsDetails(session, openKeys));
+    target.append(item);
+  }
+}
+
+function renderAiOpsSessions() {
+  const target = $("ai-ops-sessions");
+  const count = $("ai-ops-sessions-count");
+  const allSessions = Array.isArray(state.aiOpsSessions) ? state.aiOpsSessions : [];
+  renderAiOpsRecentResults(Array.isArray(state.aiOpsRecentSessions) ? state.aiOpsRecentSessions : []);
+  if (!target) return;
+  const openKeys = new Set([...target.querySelectorAll("details[data-ai-ops-review-key]")].filter((item) => item.open).map((item) => item.dataset.aiOpsReviewKey));
+  const sessions = allSessions.filter((session) => state.taskFilter === "completed"
+    ? session.audit_status === "reviewed"
+    : session.audit_status !== "reviewed");
+  if (count) {
+    const unconfirmedCount = sessions.filter((item) => item.audit_status === "termination_unconfirmed").length;
+    count.textContent = state.taskFilter === "completed"
+      ? `감리 완료 ${sessions.length}건`
+      : `감리 대기·진행 ${sessions.length}건${unconfirmedCount ? ` · 종료 미확인 ${unconfirmedCount}건 포함` : ""}`;
+    count.className = `status-pill ${sessions.some((item) => item.audit_eligible) ? "waiting" : "available"}`;
+  }
+  const activeFilter = $("filter-tasks-active");
+  const completedFilter = $("filter-tasks-completed");
+  if (activeFilter) activeFilter.setAttribute("aria-pressed", String(state.taskFilter !== "completed"));
+  if (completedFilter) completedFilter.setAttribute("aria-pressed", String(state.taskFilter === "completed"));
+  const filterSummary = $("task-filter-summary");
+  if (filterSummary) {
+    const visibleTasks = state.tasks.filter((item) => {
+      const done = item.status === "completed" || item.status === "failed" || item.status === "cancelled";
+      return state.taskFilter === "completed" ? done : !done;
+    }).length;
+    const summaryText = `${state.taskFilter === "completed" ? "완료·기록" : "진행·대기"}: 작업 ${visibleTasks}건 · AI 세션 ${sessions.length}건`;
+    if (filterSummary.textContent !== summaryText) filterSummary.textContent = summaryText;
+  }
+  target.replaceChildren();
+  if (state.aiOpsError) {
+    target.append(node("div", `AI 세션 상태 조회 실패: ${state.aiOpsError}`, "empty-card api-read-state"));
+    return;
+  }
+  if (!sessions.length) {
+    target.append(node("div", state.taskFilter === "completed" ? "검토가 완료된 AI 세션이 없습니다." : "진행 중이거나 대기 중인 AI 세션이 없습니다.", "empty-card"));
+    return;
+  }
+  const statusLabels = {
+    termination_unconfirmed: "종료 미확인",
+    terminal_time_unknown: "종료 시각 미확인",
+    waiting_terminal_grace: "종료 확인 · 감리 대기",
+    review_pending: "감리 대기열",
+    reviewed: "감리 완료",
+    broker_running: "브로커 작업 실행 중",
+    broker_approval_waiting: "브로커 승인 대기",
+    broker_not_terminal: "브로커 종료 대기",
+    broker_terminal_awaiting_audit: "브로커 종료 · 감리 대기",
+    requires_fresh_terminal: "새 종료 증거 필요",
+  };
+  for (const session of sessions) {
+    const card = node("article", undefined, "card task-card liquid-card ai-ops-session-card");
+    const heading = node("div", undefined, "ai-ops-session-heading");
+    heading.append(node("strong", session.project_name || session.tool || "AI session", "ai-ops-session-project"));
+    heading.append(node("span", statusLabels[session.audit_status] || "상태 미확인", "status-pill waiting"));
+    card.append(heading);
+    if (session.project_name && session.tool) card.append(node("p", session.tool, "muted ai-ops-session-tool"));
+    if (session.review_summary) {
+      card.append(node("p", aiOpsVerdict(session), `ai-ops-session-verdict ${session.review_summary.has_mistake ? "has-issue" : "no-issue"}`));
+      const preview = aiOpsPreview(session);
+      if (preview) card.append(node("p", preview, "ai-ops-session-preview"));
+    }
+    if (session.last_activity_at) card.append(node("p", `최근 활동: ${session.last_activity_at}`, "muted ai-ops-wrap"));
+    card.append(aiOpsDetails(session, openKeys));
+    target.append(card);
+  }
+}
+
 function renderRuns(runsData) {
   const listTarget = $("runs-timeline-list");
   const countBadge = $("runs-active-count");
@@ -1774,8 +1966,12 @@ function renderRuns(runsData) {
 
   listTarget.replaceChildren();
   if (["unsupported", "unavailable", "unselected"].includes(readState.kind)) {
-    const message = readState.kind === "unsupported" ? "현재 브로커가 실행 기록 API를 지원하지 않습니다." : readState.kind === "unselected" ? "워크스페이스를 선택하거나 경로를 입력하면 IDE 실행 기록을 볼 수 있습니다." : "실행 기록을 불러오지 못했습니다.";
-    listTarget.append(node("div", `${message} ${readState.message}`.trim(), "empty-card api-read-state"));
+    const message = readState.kind === "unsupported"
+      ? "현재 브로커가 실행 기록 API를 지원하지 않습니다."
+      : readState.kind === "unselected"
+        ? "워크스페이스가 지정되면 실행 기록이 표시됩니다."
+        : `실행 기록을 불러오지 못했습니다. ${readState.message}`.trim();
+    listTarget.append(node("div", message, "empty-card api-read-state"));
     return;
   }
   if (readState.kind === "partial") {
@@ -1839,7 +2035,7 @@ function renderLocalLlmMetrics(metricsData) {
   if (summary) {
     summary.textContent = readState.kind === "empty" || readState.kind === "available" || readState.kind === "partial"
       ? `총 ${metrics.length}건 기록${readState.kind === "partial" ? " · 일부 오류" : ""}`
-      : readState.kind === "unsupported" ? "지원되지 않음" : "조회 실패";
+      : readState.kind === "unsupported" ? "지원되지 않음" : readState.kind === "unselected" ? "워크스페이스 미선택" : "조회 실패";
   }
 
   tbody.replaceChildren();
@@ -1848,7 +2044,11 @@ function renderLocalLlmMetrics(metricsData) {
     const td = document.createElement("td");
     td.colSpan = 8;
     td.className = "api-read-state";
-    td.textContent = `${readState.kind === "unsupported" ? "현재 브로커가 로컬 LLM 지표 API를 지원하지 않습니다." : readState.kind === "unselected" ? "워크스페이스를 선택하거나 경로를 입력하면 IDE 로컬 LLM 지표를 볼 수 있습니다." : "로컬 LLM 지표를 불러오지 못했습니다."} ${readState.message}`.trim();
+    td.textContent = readState.kind === "unsupported"
+      ? "현재 브로커가 로컬 LLM 지표 API를 지원하지 않습니다."
+      : readState.kind === "unselected"
+        ? "워크스페이스가 지정되면 로컬 LLM 지표가 표시됩니다."
+        : `로컬 LLM 지표를 불러오지 못했습니다. ${readState.message}`.trim();
     tr.append(td);
     tbody.append(tr);
     return;
@@ -1952,15 +2152,26 @@ function renderHubEcosystem() {
 }
 
 function renderHubTodos() {
-  const hosts = [$("hub-todo-items-host"), $("hub-tasks-todo-items-host")].filter(Boolean);
+  const hosts = [$("hub-tasks-todo-items-host")].filter(Boolean);
   if (!hosts.length) return;
   const filteredTodos = state.hubTodos.filter((t) => {
-    const isCompleted = t.status === "completed";
+    const isCompleted = t.status === "completed" || t.status === "done";
     return state.taskFilter === "completed" ? isCompleted : !isCompleted;
   });
-  const html = renderHubTodoListHtml(filteredTodos);
+  const followups = filteredTodos.filter((todo) => Array.isArray(todo.clarificationAnswers));
+  const legacyTodos = filteredTodos.filter((todo) => !Array.isArray(todo.clarificationAnswers));
+  const followupPriority = { needs_clarification: 0, analysis_pending: 1, ready: 2 };
+  followups.sort((a, b) => (followupPriority[a.status] ?? 3) - (followupPriority[b.status] ?? 3));
+  const html = !filteredTodos.length
+    ? renderHubTodoListHtml([])
+    : `${followups.length ? renderHubTodoListHtml(followups) : ""}${legacyTodos.length
+      ? `<details class="hub-legacy-todos"><summary>기존 항목 <span>${legacyTodos.length}</span></summary>${renderHubTodoListHtml(legacyTodos)}</details>`
+      : ""}`;
   for (const host of hosts) {
+    const legacyWasOpen = host.querySelector(".hub-legacy-todos")?.open || false;
     safeInjectHtml(host, html);
+    const legacyDisclosure = host.querySelector(".hub-legacy-todos");
+    if (legacyDisclosure) legacyDisclosure.open = legacyWasOpen;
   }
 }
 
@@ -2029,45 +2240,61 @@ function openClarificationModal(todoId) {
   state.activeClarificationTodoId = todoId;
   const modal = $("clarification-modal");
   if (!modal) return;
-  const todo = state.hubTodos.find((t) => t.id === todoId) || { id: todoId, title: "모호한 요청", clarificationQuestions: [] };
+  const todo = state.hubTodos.find((t) => t.id === todoId);
 
   if ($("clarification-todo-title")) {
-    $("clarification-todo-title").textContent = `[${todo.title || todo.id}]`;
+    $("clarification-todo-title").textContent = todo ? `[${todo.title || todo.id}]` : "";
   }
 
   const container = $("clarification-questions-container");
   if (container) {
     container.replaceChildren();
-    const questions = Array.isArray(todo.clarificationQuestions) && todo.clarificationQuestions.length
-      ? todo.clarificationQuestions
-      : [{ id: "q1", question: "검증 대상 모델은 무엇입니까?", options: ["Gemini", "Codex", "Claude"] }];
+    const answersById = new Map((todo?.clarificationAnswers || []).map((answer) => [answer.id, answer]));
+    const questions = Array.isArray(todo?.clarificationQuestions) ? todo.clarificationQuestions : [];
 
+    if (!questions.length) {
+      container.append(node("p", "추가 질문이 없습니다.", "muted"));
+    }
     for (const q of questions) {
+      const savedAnswer = q.answer?.trim() || answersById.get(q.id)?.answer?.trim() || "";
       const qBlock = node("div", undefined, "clarify-q-block");
       qBlock.append(node("span", q.question, "clarify-q-title"));
-      const input = node("input", undefined, "clarify-answer-input");
-      input.type = "text";
-      input.placeholder = "직접 답변을 입력하거나 아래 옵션을 선택하세요";
-      input.dataset.questionId = q.id;
-
       if (Array.isArray(q.options) && q.options.length) {
         const chips = node("div", undefined, "clarify-options-grid");
         for (const opt of q.options) {
-          const chip = button(opt, "clarify-opt-chip apple-tactile");
-          chip.type = "button";
-          chip.onclick = () => {
-            input.value = opt;
-            chips.querySelectorAll(".clarify-opt-chip").forEach((c) => c.classList.remove("active"));
-            chip.classList.add("active");
-          };
+          const chip = savedAnswer
+            ? node("span", opt, "clarify-opt-chip")
+            : button(opt, "clarify-opt-chip apple-tactile");
+          if (!savedAnswer) {
+            chip.type = "button";
+            chip.onclick = () => {
+              const input = qBlock.querySelector("input.clarify-answer-input");
+              if (!input) return;
+              input.value = opt;
+              chips.querySelectorAll(".clarify-opt-chip").forEach((item) => item.classList.remove("active"));
+              chip.classList.add("active");
+            };
+          }
           chips.append(chip);
         }
         qBlock.append(chips);
       }
-      qBlock.append(input);
+      if (savedAnswer) {
+        qBlock.append(node("p", `답변: ${savedAnswer}`, "clarify-saved-answer"));
+      } else {
+        const input = node("input", undefined, "clarify-answer-input");
+        input.type = "text";
+        input.placeholder = "답변 입력";
+        input.dataset.questionId = q.id;
+        qBlock.append(input);
+      }
       container.append(qBlock);
     }
   }
+  if ($("btn-submit-clarification")) $("btn-submit-clarification").disabled = !todo || !(todo.clarificationQuestions || []).some((question) => {
+    const answer = (todo.clarificationAnswers || []).find((item) => item.id === question.id && item.answer?.trim());
+    return !question.answer?.trim() && !answer;
+  });
 
   modal.classList.remove("hidden");
 }
@@ -2160,8 +2387,10 @@ async function refreshOnce({ force = false } = {}) {
     const tokenPath = force ? "/v1/tokens/status?force=1" : "/v1/tokens/status";
     const runsUrl = workspaceReadUrl("/v1/runs");
     const metricsUrl = workspaceReadUrl("/v1/metrics/local-llm");
+    const aiOpsUrl = workspaceReadUrl("/v1/ai-ops/sessions");
+    const aiOpsRecentPromise = api("/v1/ai-ops/sessions").catch((error) => ({ ok: false, sessions: [], errors: [error.message || String(error)] }));
     const unselected = () => ({ error: Object.assign(new Error("워크스페이스를 선택하거나 경로를 입력하세요."), { kind: "unselected" }) });
-    const [capRes, taskRes, appRes, tokenRes, runsRes, metricsRes, workspacesRes, settingsRes, hubRes] = await Promise.all([
+    const [capRes, taskRes, appRes, tokenRes, runsRes, metricsRes, workspacesRes, settingsRes, hubRes, aiOpsRes, aiOpsRecentRes] = await Promise.all([
       api("/v1/capabilities").catch(() => ({ capabilities: [] })),
       api("/v1/tasks").catch(() => ({ tasks: [] })),
       api("/v1/approvals").catch(() => ({ approvals: [] })),
@@ -2171,11 +2400,19 @@ async function refreshOnce({ force = false } = {}) {
       api("/v1/workspaces").catch(() => ({ workspaces: [] })),
       api("/v1/settings/quota").catch((error) => ({ ok: false, error })),
       api(force ? "/v1/hub/overview?refresh=1" : "/v1/hub/overview").catch((error) => ({ ok: false, error })),
+      aiOpsUrl
+        ? api(aiOpsUrl).catch((error) => ({ ok: false, sessions: [], errors: [error.message || String(error)] }))
+        : aiOpsRecentPromise,
+      aiOpsRecentPromise,
     ]);
 
     if (Array.isArray(capRes.capabilities)) state.capabilities = capRes.capabilities;
     if (Array.isArray(taskRes.tasks)) state.tasks = taskRes.tasks;
     if (Array.isArray(appRes.approvals)) state.approvals = appRes.approvals;
+    state.aiOpsSessions = aiOpsRes?.ok && Array.isArray(aiOpsRes.sessions) ? aiOpsRes.sessions : [];
+    state.aiOpsError = aiOpsRes?.ok === false ? (aiOpsRes.errors?.[0] || aiOpsRes.error?.message || "AI Ops status unavailable.") : "";
+    state.aiOpsRecentSessions = aiOpsRecentRes?.ok && Array.isArray(aiOpsRecentRes.sessions) ? aiOpsRecentRes.sessions : [];
+    state.aiOpsRecentError = aiOpsRecentRes?.ok === false ? (aiOpsRecentRes.errors?.[0] || aiOpsRecentRes.error?.message || "AI Ops recent reviews unavailable.") : "";
     state.workspaces = Array.isArray(workspacesRes.workspaces) ? workspacesRes.workspaces : [];
     renderWorkspaceChoices();
     if (settingsRes?.ok) applyQuotaSettingsEnvelope(settingsRes);
@@ -2257,7 +2494,7 @@ async function refreshOnce({ force = false } = {}) {
                 showToast(`⚡ [Pre-warm] ${msg}`, false);
               }
             }
-            if (state.activeTab === "logs") void refreshLogs();
+            if (logsSectionActive()) void refreshLogs();
           }
         } catch (error) {
           if (!state.prewarmNotificationClaimWarningShown) {
@@ -2278,13 +2515,14 @@ async function refreshOnce({ force = false } = {}) {
     renderHomeStats();
     renderAgents();
     renderTasks();
+    renderAiOpsSessions();
     renderRuns(runsRes);
     renderLocalLlmMetrics(metricsRes);
     renderHubEcosystem();
     renderHubTodos();
     renderHubPlaybooks();
     renderHubSettings();
-    if (state.activeTab === "logs") void refreshLogs();
+    if (logsSectionActive()) void refreshLogs();
   } catch (error) {
     state.previousTokenStatus = state.tokenStatus;
     state.tokenStatus = null;
@@ -2298,6 +2536,7 @@ async function refreshOnce({ force = false } = {}) {
     renderHomeStats();
     renderAgents();
     renderTasks();
+    renderAiOpsSessions();
     renderHubEcosystem();
     renderHubTodos();
     renderHubPlaybooks();
@@ -2536,9 +2775,42 @@ export function setupDragAndDropReorder({
 }
 
 function bindEvents() {
+  const aiOpsStatus = $("ai-ops-manager-status");
+  const aiOpsEndpoint = $("ai-ops-endpoint");
+  const aiOpsDesktopOnly = isTauri();
+  if (aiOpsStatus) aiOpsStatus.hidden = !aiOpsDesktopOnly;
+  if (aiOpsEndpoint) aiOpsEndpoint.disabled = !aiOpsDesktopOnly;
+  document.querySelectorAll("[data-ai-ops-action]").forEach((button) => {
+    button.disabled = !aiOpsDesktopOnly;
+  });
+  const aiOpsPlatformGuidance = $("ai-ops-manager-platform-guidance");
+  if (aiOpsPlatformGuidance) aiOpsPlatformGuidance.hidden = aiOpsDesktopOnly;
+  document.querySelectorAll("[data-ai-ops-action]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const action = button.dataset.aiOpsAction;
+      if (!isTauri()) {
+        if (aiOpsStatus) aiOpsStatus.textContent = "AI Ops task management requires the desktop app.";
+        return;
+      }
+      if (action === "remove" && !window.confirm("Remove the AI Ops scheduled task and unchanged files? Session/review state is preserved.")) return;
+      if (aiOpsStatus) aiOpsStatus.textContent = `${action}…`;
+      try {
+        const raw = await invoke("manage_ai_ops", { action, endpoint: action === "configure" ? (aiOpsEndpoint?.value || "") : null });
+        const result = JSON.parse(raw);
+        if (aiOpsStatus) aiOpsStatus.textContent = `${result.taskState || "status"}: ${result.message || "Completed."}`;
+      } catch (error) {
+        if (aiOpsStatus) aiOpsStatus.textContent = String(error?.message || error).slice(0, 500);
+      }
+    });
+  });
   // Navigation dock buttons
   document.querySelectorAll(".nav-link").forEach((link) => {
     link.onclick = () => switchTab(link.dataset.section);
+  });
+  window.addEventListener("hashchange", () => switchTab(location.hash || initialTabTarget()));
+  const settingsLogs = $("settings-logs");
+  settingsLogs?.addEventListener("toggle", () => {
+    if (state.activeTab === "settings" && settingsLogs.open) void refreshLogs();
   });
   $("workspace-context-select")?.addEventListener("change", () => {
     if ($("workspace-context-path")) $("workspace-context-path").value = "";
@@ -2556,29 +2828,11 @@ function bindEvents() {
   });
 
   // Squircle Launchers
-  document.querySelectorAll("[data-launcher]").forEach((btn) => {
-    btn.onclick = () => {
-      const target = btn.dataset.launcher;
-      if (target === "agents") switchTab("agents");
-      else if (target === "obsidian") switchTab("tasks");
-      else if (target === "hub") openIntegrationModal();
-      else if (target === "playbooks") switchTab("tasks");
-      else if (target === "runs") switchTab("tasks");
-      else if (target === "settings") switchTab("settings");
-    };
-  });
   if ($("launcher-hub-folder")) {
     $("launcher-hub-folder").onclick = () => openIntegrationModal();
   }
 
-  // Setup Drag-and-Drop Reorder (Home squircle launchers + Token view provider cards)
-  setupDragAndDropReorder({
-    containerSelector: ".squircle-grid",
-    itemSelector: ".launcher-card",
-    storageKey: "ip_order_squircles",
-    getId: (el) => el.dataset.launcher,
-  });
-
+  // Setup Drag-and-Drop Reorder for Token view provider cards.
   providerDndController = setupDragAndDropReorder({
     containerSelector: ".token-providers-grid",
     itemSelector: ".provider-card",
@@ -2617,29 +2871,7 @@ function bindEvents() {
       }
     };
   }
-  if ($("btn-open-token-detail")) $("btn-open-token-detail").onclick = () => switchTab("tokens");
-  if ($("btn-quick-tokens-jump")) $("btn-quick-tokens-jump").onclick = () => switchTab("tokens");
-
-  // Ingest forms
-  if ($("omni-command-form")) {
-    $("omni-command-form").onsubmit = async (e) => {
-      e.preventDefault();
-      const input = $("command-input");
-      const val = input?.value?.trim();
-      if (!val) return;
-      try {
-        await api("/v1/hub/ingest", {
-          method: "POST",
-          body: JSON.stringify({ title: val, text: val, rawText: val, originChannel: "omni-command" }),
-        });
-        input.value = "";
-        showToast("새 할 일이 등록되었습니다.");
-        await refreshHub({ force: true });
-      } catch (err) {
-        showToast(`등록 실패: ${err.message}`, true);
-      }
-    };
-  }
+  // Ingest form
   if ($("task-ingest-form")) {
     $("task-ingest-form").onsubmit = async (e) => {
       e.preventDefault();
@@ -2669,6 +2901,7 @@ function bindEvents() {
       filterActiveBtn.classList.add("active");
       filterCompletedBtn.classList.remove("active");
       renderTasks();
+      renderAiOpsSessions();
       renderHubTodos();
     };
     filterCompletedBtn.onclick = () => {
@@ -2676,50 +2909,13 @@ function bindEvents() {
       filterCompletedBtn.classList.add("active");
       filterActiveBtn.classList.remove("active");
       renderTasks();
+      renderAiOpsSessions();
       renderHubTodos();
     };
   }
 
   // Quick nav buttons on home tab
   document.addEventListener("click", async (e) => {
-    const quickBtn = e.target.closest(".quick-nav-btn");
-    if (quickBtn && quickBtn.dataset.target) switchTab(quickBtn.dataset.target);
-
-    const claudeBtn = e.target.closest(".register-claude");
-    if (claudeBtn) {
-      try {
-        await api("/v1/integrations/claude/register", { method: "POST", body: JSON.stringify({ confirm: true }) });
-        showToast("⚡ Claude Desktop에 Integrated Power MCP가 등록되었습니다.");
-      } catch (err) {
-        showToast(`Claude 등록 실패: ${err.message}`, true);
-      }
-    }
-
-    const chatgptBtn = e.target.closest(".copy-chatgpt-mcp");
-    if (chatgptBtn) {
-      await copyToClipboard(`${API}/mcp`, "📋 ChatGPT 맞춤형 MCP SSE URL이 복사되었습니다.");
-    }
-
-    const claudeCopyBtn = e.target.closest(".copy-claude-mcp");
-    if (claudeCopyBtn) {
-      try {
-        const spec = await api("/v1/integrations/claude/spec");
-        await copyToClipboard(spec.snippet || JSON.stringify(spec.spec, null, 2), "📋 Claude 설정 JSON이 복사되었습니다.");
-      } catch (err) {
-        showToast("설정 복사 실패: " + err.message, true);
-      }
-    }
-
-    const genericMcpBtn = e.target.closest(".copy-generic-mcp");
-    if (genericMcpBtn) {
-      try {
-        const spec = await api("/v1/integrations/mcp/spec");
-        await copyToClipboard(spec.snippet || JSON.stringify(spec.spec, null, 2), "📋 MCP 설정 JSON이 복사되었습니다.");
-      } catch (err) {
-        showToast("설정 복사 실패: " + err.message, true);
-      }
-    }
-
     // Hub Clarify button -> opens clarification modal
     const clarifyBtn = e.target.closest(".hub-btn-clarify");
     if (clarifyBtn) {
@@ -2784,14 +2980,6 @@ function bindEvents() {
   });
 
   // Hub Todo & Settings Action Buttons
-  if ($("hub-todo-refresh-btn")) {
-    $("hub-todo-refresh-btn").onclick = async () => {
-      showToast("통합 할 일 목록을 갱신하는 중…");
-      await refreshHub({ force: true });
-      showToast("통합 할 일 목록이 갱신되었습니다.");
-    };
-  }
-
   const handleTodoSync = async () => {
     showToast("마크다운 할 일 파일을 동기화하는 중…");
     try {
@@ -2802,25 +2990,7 @@ function bindEvents() {
       showToast(`동기화 실패: ${err.message}`, true);
     }
   };
-  if ($("hub-todo-sync-btn")) $("hub-todo-sync-btn").onclick = handleTodoSync;
   if ($("hub-tasks-todo-sync-btn")) $("hub-tasks-todo-sync-btn").onclick = handleTodoSync;
-
-  const handleNewTodo = async () => {
-    const title = window.prompt("새 할 일 제목 또는 마크다운 항목 (- [ ] ...):");
-    if (!title || !title.trim()) return;
-    try {
-      await api("/v1/hub/ingest", {
-        method: "POST",
-        body: JSON.stringify({ title: title.trim(), text: title.trim(), rawText: title.trim(), originChannel: "dashboard" }),
-      });
-      await refreshHub({ force: true });
-      showToast("새 할 일이 등록되었습니다.");
-    } catch (err) {
-      showToast(`할 일 추가 실패: ${err.message}`, true);
-    }
-  };
-  if ($("hub-todo-new-btn")) $("hub-todo-new-btn").onclick = handleNewTodo;
-  if ($("hub-tasks-todo-new-btn")) $("hub-tasks-todo-new-btn").onclick = handleNewTodo;
 
   if ($("btn-detect-vaults")) {
     $("btn-detect-vaults").onclick = async () => {
@@ -2918,6 +3088,27 @@ function bindEvents() {
     const k = toggleBtn.dataset.provider;
     if (k) toggleProvider(k);
   });
+  const cardEditToggle = $("token-card-edit-toggle");
+  if (cardEditToggle) cardEditToggle.onclick = () => setTokenCardEditing(!tokenCardEditing);
+  const cardEditorList = $("token-card-editor-list");
+  cardEditorList?.addEventListener("click", (event) => {
+    const action = event.target.closest("[data-token-card-remove], [data-token-card-restore]");
+    if (!action) return;
+    const removeId = action.dataset.tokenCardRemove;
+    const restoreId = action.dataset.tokenCardRestore;
+    if (removeId && !tokenCardEditing) return;
+    if (removeId) removedTokenCards.add(removeId);
+    if (restoreId) removedTokenCards.delete(restoreId);
+    persistRemovedTokenCards();
+    applyProviderVisibility();
+    const next = removeId
+      ? cardEditorList.querySelector(`[data-token-card-restore="${CSS.escape(removeId)}"]`)
+      : tokenCardEditing && cardEditorList.querySelector(`[data-token-card-remove="${CSS.escape(restoreId)}"]`);
+    (next || cardEditToggle)?.focus();
+    showToast(removeId ? "토큰 카드가 삭제되었습니다." : "토큰 카드가 다시 추가되었습니다.");
+  });
+  $("token-card-empty-settings-link")?.addEventListener("click", openTokenCardEditor);
+
   if ($("provider-visibility-reset")) $("provider-visibility-reset").onclick = () => {
     for (const k of Object.keys(providerVisibility)) providerVisibility[k] = true;
     persistProviderVisibility();
@@ -2936,7 +3127,6 @@ function bindEvents() {
     const previous = state.notifyOnFullTokens;
     state.notifyOnFullTokens = checked;
     state.quotaSettings.notifyOnFull = checked;
-    if ($("token-notify-quick-toggle")) $("token-notify-quick-toggle").checked = checked;
     if ($("setting-token-notify-toggle")) $("setting-token-notify-toggle").checked = checked;
     if (checked) {
       requestNotificationPermission();
@@ -2945,16 +3135,11 @@ function bindEvents() {
       if (!saved && state.notifyOnFullTokens === checked) {
         state.notifyOnFullTokens = previous;
         state.quotaSettings.notifyOnFull = previous;
-        if ($("token-notify-quick-toggle")) $("token-notify-quick-toggle").checked = previous;
         if ($("setting-token-notify-toggle")) $("setting-token-notify-toggle").checked = previous;
       }
     });
   };
 
-  if ($("token-notify-quick-toggle")) {
-    $("token-notify-quick-toggle").checked = state.notifyOnFullTokens;
-    $("token-notify-quick-toggle").onchange = (e) => syncNotifyToggles(e.target.checked);
-  }
   if ($("setting-token-notify-toggle")) {
     $("setting-token-notify-toggle").checked = state.notifyOnFullTokens;
     $("setting-token-notify-toggle").onchange = (e) => syncNotifyToggles(e.target.checked);
@@ -3072,32 +3257,11 @@ function bindEvents() {
   }
   const extToggle = $("external-providers-toggle");
   if (extToggle) {
-    extToggle.onclick = () => switchTab("settings");
-  }
-
-  if ($("btn-settings-claude")) {
-    $("btn-settings-claude").onclick = async () => {
-      try {
-        await api("/v1/integrations/claude/register", { method: "POST", body: JSON.stringify({ confirm: true }) });
-        showToast("⚡ Claude Desktop 설정에 Integrated Power MCP가 등록되었습니다.");
-      } catch (err) {
-        showToast("Claude 등록 실패: " + err.message, true);
-      }
-    };
-  }
-  if ($("btn-settings-claude-copy")) {
-    $("btn-settings-claude-copy").onclick = async () => {
-      try {
-        const spec = await api("/v1/integrations/claude/spec");
-        await copyToClipboard(spec.snippet || JSON.stringify(spec.spec, null, 2), "📋 Claude 설정 JSON이 복사되었습니다.");
-      } catch (err) {
-        showToast("설정 복사 실패: " + err.message, true);
-      }
-    };
-  }
-  if ($("btn-settings-chatgpt")) {
-    $("btn-settings-chatgpt").onclick = async () => {
-      await copyToClipboard(`${API}/mcp`, "📋 ChatGPT 맞춤형 MCP SSE URL이 복사되었습니다.");
+    extToggle.onclick = () => {
+      switchTab("settings");
+      const advanced = $("settings-advanced");
+      if (advanced instanceof HTMLDetailsElement) advanced.open = true;
+      requestAnimationFrame(() => $("settings-external-providers")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     };
   }
 
@@ -3142,12 +3306,8 @@ function bindEvents() {
     if (!control) return;
 
     try {
-      if (control.classList.contains("select-main-btn") && control.dataset.provider) {
-        state.mainProvider = control.dataset.provider;
-        renderMainAgent();
-        switchTab("home");
-      } else if (control.classList.contains("copy-chatgpt-mcp")) {
-        await copyToClipboard(`${API}/mcp`, `ChatGPT 맞춤형 MCP URL ('${API}/mcp')이 복사되었습니다.`);
+      if (control.classList.contains("copy-chatgpt-mcp")) {
+        await copyToClipboard(`${API}/mcp`, "📋 ChatGPT 맞춤형 MCP SSE URL이 복사되었습니다.");
       } else if (control.classList.contains("copy-chatgpt-stdio")) {
         const spec = await api("/v1/integrations/chatgpt/spec").catch(() => null);
         const entry = spec?.spec || spec?.snippet || { command: "node", args: [`${API}/mcp`] };
@@ -3156,10 +3316,20 @@ function bindEvents() {
         const res = await api("/v1/integrations/claude/register", { method: "POST", body: JSON.stringify({ confirm: true }) });
         showToast(`Claude Desktop에 Integrated Power MCP가 등록되었습니다 (${res.changed ? "신규 등록" : "이미 최신"}). Claude를 재시작하세요.`);
         await refresh();
-      } else if (control.classList.contains("copy-claude-mcp") || control.classList.contains("copy-generic-mcp")) {
-        const res = await api("/v1/integrations/claude/spec").catch(() => null);
-        const snippet = res?.snippet || { mcpServers: { "integrated-power": { command: "node", args: [`${API}/mcp`] } } };
-        await copyToClipboard(JSON.stringify(snippet, null, 2), "MCP 설정 JSON이 클립보드에 복사되었습니다.");
+      } else if (control.classList.contains("copy-claude-mcp")) {
+        try {
+          const spec = await api("/v1/integrations/claude/spec");
+          await copyToClipboard(spec.snippet || JSON.stringify(spec.spec, null, 2), "📋 Claude 설정 JSON이 복사되었습니다.");
+        } catch (err) {
+          showToast("설정 복사 실패: " + err.message, true);
+        }
+      } else if (control.classList.contains("copy-generic-mcp")) {
+        try {
+          const spec = await api("/v1/integrations/mcp/spec");
+          await copyToClipboard(spec.snippet || JSON.stringify(spec.spec, null, 2), "📋 MCP 설정 JSON이 복사되었습니다.");
+        } catch (err) {
+          showToast("설정 복사 실패: " + err.message, true);
+        }
       } else if (control.classList.contains("delegate")) {
         await api("/v1/tasks/delegate", {
           method: "POST",
@@ -3211,6 +3381,87 @@ const persistProviderVisibility = () => {
   }
 };
 const providerVisibility = loadProviderVisibility();
+const REMOVED_TOKEN_CARDS_KEY = "ip_removed_provider_cards";
+const loadRemovedTokenCards = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(REMOVED_TOKEN_CARDS_KEY) || "[]");
+    return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string" && id.startsWith("provider-")) : []);
+  } catch {
+    return new Set();
+  }
+};
+const removedTokenCards = loadRemovedTokenCards();
+let tokenCardEditing = false;
+
+const persistRemovedTokenCards = () => {
+  try {
+    localStorage.setItem(REMOVED_TOKEN_CARDS_KEY, JSON.stringify([...removedTokenCards]));
+  } catch {
+    /* non-critical */
+  }
+};
+
+function renderTokenCardEditor(cards) {
+  const list = $("token-card-editor-list");
+  if (!list) return;
+  const entries = cards
+    .filter((card) => card.id && card.dataset.slotEmpty !== "true")
+    .map((card) => ({
+      id: card.id,
+      label: card.querySelector(".provider-pill")?.textContent?.trim() || card.dataset.externalId || card.id,
+      removed: removedTokenCards.has(card.id),
+    }));
+  const signature = JSON.stringify(entries);
+  if (list.dataset.renderSignature === signature) return;
+  list.dataset.renderSignature = signature;
+  list.replaceChildren();
+  if (!entries.length) {
+    list.append(node("p", "표시할 토큰 카드가 없습니다.", "muted"));
+    return;
+  }
+  for (const entry of entries) {
+    const row = node("div", undefined, "provider-card-editor-item");
+    row.setAttribute("role", "listitem");
+    const label = node("span", entry.label, "provider-card-editor-label");
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "button secondary compact-btn apple-tactile";
+    if (entry.removed) {
+      action.dataset.tokenCardRestore = entry.id;
+      action.textContent = "다시 추가";
+      action.setAttribute("aria-label", entry.label + " 카드 다시 추가");
+    } else {
+      action.dataset.tokenCardRemove = entry.id;
+      action.textContent = "삭제";
+      action.setAttribute("aria-label", entry.label + " 카드 삭제");
+    }
+    row.append(label, action);
+    list.append(row);
+  }
+}
+
+function setTokenCardEditing(enabled) {
+  tokenCardEditing = Boolean(enabled);
+  document.querySelectorAll("#view-tokens .token-providers-grid").forEach((grid) => {
+    grid.classList.toggle("token-cards-editing", tokenCardEditing);
+  });
+  $("token-card-editor-list")?.classList.toggle("token-cards-editing", tokenCardEditing);
+  const toggle = $("token-card-edit-toggle");
+  if (toggle) {
+    toggle.setAttribute("aria-pressed", String(tokenCardEditing));
+    toggle.textContent = tokenCardEditing ? "편집 완료" : "편집 모드 시작";
+  }
+}
+
+function openTokenCardEditor() {
+  switchTab("settings");
+  const target = $("settings-token-cards");
+  requestAnimationFrame(() => {
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
 const toggleProvider = (k) => {
   const current = providerVisibility[k] !== false;
   providerVisibility[k] = !current;
@@ -3218,14 +3469,15 @@ const toggleProvider = (k) => {
   applyProviderVisibility();
 };
 const applyProviderVisibility = () => {
-  document.querySelectorAll(".token-providers-grid .provider-card").forEach((card) => {
-    if (card.dataset.slotEmpty === "true") {
+  const cards = [...document.querySelectorAll("#view-tokens .token-providers-grid .provider-card")];
+  for (const card of cards) {
+    if (card.dataset.slotEmpty === "true" || removedTokenCards.has(card.id)) {
       card.style.display = "none";
-      return;
+      continue;
     }
     const toggleBtn = card.querySelector(".provider-toggle[data-provider]");
     const key = card.dataset.provider || toggleBtn?.dataset.provider;
-    if (!key) return;
+    if (!key) continue;
     const isExpanded = providerVisibility[key] !== false;
     card.classList.toggle("is-collapsed", !isExpanded);
     card.style.display = "";
@@ -3234,7 +3486,10 @@ const applyProviderVisibility = () => {
       toggleBtn.title = "블록 접기/펼치기";
       toggleBtn.classList.toggle("is-off", !isExpanded);
     }
-  });
+  }
+  const empty = $("token-providers-removed-empty");
+  if (empty) empty.hidden = cards.some((card) => card.dataset.slotEmpty !== "true" && !removedTokenCards.has(card.id));
+  renderTokenCardEditor(cards);
 };
 
 const EXTERNAL_KEY = "ip_external_providers";
@@ -3815,7 +4070,7 @@ applyTheme(localStorage.getItem("ipcc.liquidTheme") || "titanium");
 // Initial setup
 state.externalProviders = loadExternalProviders();
 bindEvents();
-switchTab("tokens"); // DEFAULT ON OPEN
+switchTab(location.hash || initialTabTarget()); // default Tokens; migrate known tab/hash entries
 renderTokens();
 renderMainAgent();
 renderHomeStats();

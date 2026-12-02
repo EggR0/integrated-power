@@ -1,6 +1,6 @@
 [CmdletBinding(DefaultParameterSetName = "PromptFile")]
 param(
-    [Parameter(Mandatory = $true, ParameterSetName = "PromptFile")]
+    [Parameter(ParameterSetName = "PromptFile")]
     [string]$PromptFile,
 
     [Parameter(Mandatory = $true, ParameterSetName = "PromptText")]
@@ -44,7 +44,17 @@ param(
 
     [string]$SelectedBy = "manual",
 
-    [string]$SelectionReason = ""
+    [string]$SelectionReason = "",
+
+    [switch]$DirectNoProxy,
+
+    [switch]$ReviewJson,
+
+    [switch]$NoCredentials,
+
+    [switch]$ListModelsOnly,
+
+    [switch]$RequireAvailableModel
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,9 +83,11 @@ function Write-Utf8NoBom {
 function Invoke-CurlJson {
     param(
         [Parameter(Mandatory = $true)]
-        [string[]]$Arguments
+        [string[]]$Arguments,
+        [switch]$DirectNoProxy
     )
 
+    if ($DirectNoProxy) { $Arguments = @("--disable", "--noproxy", "*") + $Arguments }
     $output = & curl.exe @Arguments 2>&1
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
@@ -224,22 +236,44 @@ function Get-FirstModelId {
         [string]$ApiKey = ""
     )
 
-    $curlArgs = @("-sS", "--max-time", "5", $ModelsUrl)
-    if (![string]::IsNullOrWhiteSpace($ApiKey)) {
-        $curlArgs += @("-H", "Authorization: Bearer $ApiKey")
-    }
-
     try {
-        $models = Invoke-CurlJson -Arguments $curlArgs
-        if ($models.data -and $models.data.Count -gt 0 -and $models.data[0].id) {
-            return [string]$models.data[0].id
-        }
-    }
-    catch {
+        $models = @(Get-ModelCatalog -ModelsUrl $ModelsUrl -ApiKey $ApiKey -DirectNoProxy:$DirectNoProxy)
+        if ($models.Count -gt 0) { return [string]$models[0].id }
+    } catch {
         throw "Unable to auto-detect a vLLM model from $ModelsUrl. Pass -Model explicitly. $($_.Exception.Message)"
     }
 
     throw "Unable to auto-detect a vLLM model from $ModelsUrl. Pass -Model explicitly."
+}
+
+function Get-ModelCatalog {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ModelsUrl,
+
+        [string]$ApiKey = "",
+
+        [switch]$DirectNoProxy
+    )
+
+    $curlArgs = @("-sS", "--max-time", "5", $ModelsUrl)
+    if (![string]::IsNullOrWhiteSpace($ApiKey)) {
+        $curlArgs += @("-H", "Authorization: Bearer $ApiKey")
+    }
+    $models = Invoke-CurlJson -Arguments $curlArgs -DirectNoProxy:$DirectNoProxy
+    if ($models.error) { throw "vLLM model inventory returned an error." }
+    if ($null -eq $models.data -or $models.data -is [string]) {
+        throw "vLLM model inventory did not include a data array."
+    }
+
+    foreach ($entry in @($models.data)) {
+        $id = [string]$entry.id
+        if ([string]::IsNullOrWhiteSpace($id)) { continue }
+        [pscustomobject]@{
+            id = $id
+            root = [string]$entry.root
+        }
+    }
 }
 
 function Resolve-OpenAIBaseUrl {
@@ -302,10 +336,23 @@ if ([string]::IsNullOrWhiteSpace($Model) -and $orchestratorSettings.LocalLlm -an
 $baseUrl = Resolve-OpenAIBaseUrl -Endpoint $Endpoint
 $modelsUrl = "$baseUrl/models"
 $chatUrl = "$baseUrl/chat/completions"
-$apiKey = $env:VLLM_API_KEY
+$apiKey = if ($NoCredentials) { "" } else { $env:VLLM_API_KEY }
+
+if ($ListModelsOnly) {
+    $catalog = @(Get-ModelCatalog -ModelsUrl $modelsUrl -ApiKey $apiKey -DirectNoProxy:$DirectNoProxy)
+    ConvertTo-Json -InputObject @($catalog) -Depth 4 -Compress
+    exit 0
+}
 
 if ([string]::IsNullOrWhiteSpace($Model)) {
     $Model = Get-FirstModelId -ModelsUrl $modelsUrl -ApiKey $apiKey
+}
+if ($RequireAvailableModel) {
+    if ([string]::IsNullOrWhiteSpace($Model)) { throw "An exact model ID is required for model availability verification." }
+    $catalog = @(Get-ModelCatalog -ModelsUrl $modelsUrl -ApiKey $apiKey -DirectNoProxy:$DirectNoProxy)
+    if (@($catalog | Where-Object { [string]$_.id -ceq $Model }).Count -eq 0) {
+        throw "Required model '$Model' is absent from $modelsUrl."
+    }
 }
 
 $promptPath = ""
@@ -314,6 +361,7 @@ if ($PSCmdlet.ParameterSetName -eq "PromptText") {
     $prompt = [string]$PromptText
 }
 else {
+    if ([string]::IsNullOrWhiteSpace($PromptFile)) { throw "Pass -PromptFile or -PromptText unless -ListModelsOnly is used." }
     $promptPath = [string](Resolve-Path -LiteralPath $PromptFile)
     $prompt = [string](Get-Content -Raw -Encoding UTF8 -LiteralPath $promptPath)
     $promptBrainRoot = Get-IntegratedPowerAntigravityBrainSessionRoot -Path $promptPath
@@ -372,6 +420,13 @@ $bodyObject = [pscustomobject]@{
     max_tokens  = [int]$MaxTokens
     temperature = [double]$Temperature
 }
+if ($ReviewJson) {
+    $bodyObject | Add-Member -NotePropertyName response_format -NotePropertyValue ([pscustomobject]@{ type = "json_object" })
+    $bodyObject | Add-Member -NotePropertyName chat_template_kwargs -NotePropertyValue ([pscustomobject]@{ enable_thinking = $true })
+    if ($MaxTokens -gt 2048) {
+        $bodyObject | Add-Member -NotePropertyName thinking_token_budget -NotePropertyValue ([int]($MaxTokens - 2048))
+    }
+}
 $body = $bodyObject | ConvertTo-Json -Depth 10
 
 $startedAt = Get-Date
@@ -397,7 +452,7 @@ try {
     }
 
     Write-Host "Sending prompt to vLLM ($Model) at $chatUrl..."
-    $response = Invoke-CurlJson -Arguments $curlArgs
+    $response = Invoke-CurlJson -Arguments $curlArgs -DirectNoProxy:$DirectNoProxy
 }
 catch {
     $requestError = $_.Exception.Message
@@ -426,6 +481,12 @@ try {
     if ($response.error) {
         $message = if ($response.error.message) { $response.error.message } else { ($response.error | ConvertTo-Json -Depth 10) }
         throw "vLLM returned an error: $message"
+    }
+    if ($ReviewJson) {
+        $servedModel = [string]$response.model
+        if ([string]::IsNullOrWhiteSpace($servedModel) -or $servedModel -cne $Model) {
+            throw "Review response model mismatch: requested '$Model', served '$servedModel'."
+        }
     }
 
     $content = $null

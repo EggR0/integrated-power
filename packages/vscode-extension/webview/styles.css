@@ -57,6 +57,11 @@ body {
   min-width: 0;
   max-width: 100%;
 }
+.broker-ai-ops-manager,
+.broker-ai-ops-actions { min-width: 0; max-width: 100%; }
+.broker-ai-ops-manager { display: grid; gap: 6px; margin: 8px 0; }
+.broker-ai-ops-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.broker-ai-ops-manager .broker-input { box-sizing: border-box; width: 100%; }
 
 .broker-panel {
   margin-top: 10px;

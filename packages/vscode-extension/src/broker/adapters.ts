@@ -321,7 +321,7 @@ export class OpenAiCompatibleLocalAdapter implements AgentAdapter {
 
   public async connectConversation(_conversationId: string): Promise<void> {}
 
-  public async submit(task: TaskEnvelope, prompt: string): Promise<{ text: string; provider: "local.openai-compatible" }> {
+  public async submit(task: TaskEnvelope, prompt: string, options?: { model?: string; taskType?: string; taskScale?: string; endpoint?: string; contextHintTokens?: number }): Promise<{ text: string; provider: "local.openai-compatible"; model?: string }> {
     const capability = await this.discover();
     if (!capability.available) throw new Error(capability.reason ?? "Local model unavailable.");
     const controller = new AbortController();
@@ -329,9 +329,13 @@ export class OpenAiCompatibleLocalAdapter implements AgentAdapter {
     const timeoutMs = Number.parseInt(process.env.INTEGRATED_POWER_LOCAL_TIMEOUT_MS ?? "120000", 10);
     const timeout = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? Math.max(10_000, timeoutMs) : 120_000);
     try {
-      const result = await runLegacyLocalLlm(task, prompt, this.endpoint);
+      const result = await runLegacyLocalLlm(task, prompt, options?.endpoint || this.endpoint, options?.model, {
+        taskType: options?.taskType,
+        taskScale: options?.taskScale,
+        contextHintTokens: options?.contextHintTokens,
+      });
       this.model = result.model;
-      return { provider: this.provider, text: result.text };
+      return { provider: this.provider, text: result.text, model: result.model };
     } finally {
       clearTimeout(timeout);
       this.running.delete(task.id);

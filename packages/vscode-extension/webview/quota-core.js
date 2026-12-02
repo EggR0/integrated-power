@@ -57,6 +57,7 @@ var IPQuota = (() => {
     formatResetTime: () => formatResetTime,
     formatTokenCount: () => formatTokenCount,
     generateAntigravityStopScript: () => generateAntigravityStopScript,
+    isResetCountdownActive: () => isResetCountdownActive,
     isServiceActiveForSummary: () => isServiceActiveForSummary,
     localLoadedModelLabel: () => localLoadedModelLabel,
     localServerBadge: () => localServerBadge,
@@ -379,10 +380,22 @@ var IPQuota = (() => {
       short: `\xB7 ${diffMins}m`
     };
   }
-  function formatQuotaPercentage(pct, decimals = 2) {
+  function isResetCountdownActive(label, resetTime, nowMs = Date.now()) {
+    if (!resetTime) return false;
+    const date = new Date(resetTime);
+    const resetEpoch = date.getTime();
+    if (Number.isNaN(resetEpoch)) return false;
+    const diffMs = resetEpoch - nowMs;
+    if (diffMs <= 0) return false;
+    if (label === "Weekly") {
+      return diffMs < 168 * 3600 * 1e3 - 1 * 3600 * 1e3;
+    }
+    return diffMs < 5 * 3600 * 1e3 - 15 * 60 * 1e3;
+  }
+  function formatQuotaPercentage(pct, decimals = 2, capBelow100 = false) {
     if (!Number.isFinite(pct)) return 0 .toFixed(decimals);
     const clamped = Math.max(0, Math.min(100, pct));
-    if (clamped >= 99.9999) return 100 .toFixed(decimals);
+    if (!capBelow100 && clamped >= 99.9999) return 100 .toFixed(decimals);
     const formatted = clamped.toFixed(decimals);
     if (Number(formatted) >= 100) {
       const step = Math.pow(10, -decimals);
@@ -521,9 +534,24 @@ var IPQuota = (() => {
         }
       }
     }
-    const displayPercentage = isWeeklyExhausted ? 0 : percentage;
-    const pct2 = percentage !== void 0 ? formatQuotaPercentage(percentage, 2) : void 0;
-    const pct1 = percentage !== void 0 ? formatQuotaPercentage(percentage, 1) : void 0;
+    let effectiveResetTime = rawResetTime;
+    if (isWeeklyExhausted && pairedWeeklyPrefix) {
+      const pairedResetTime = status[`${pairedWeeklyPrefix}ResetTime`];
+      if (pairedResetTime) {
+        effectiveResetTime = pairedResetTime;
+      }
+    }
+    const nowMs = Date.now();
+    const resetDate = effectiveResetTime ? new Date(effectiveResetTime) : void 0;
+    const resetEpoch = resetDate && !Number.isNaN(resetDate.getTime()) ? resetDate.getTime() : void 0;
+    const diffMs = resetEpoch !== void 0 ? resetEpoch - nowMs : void 0;
+    const countdown = formatRefreshCountdown(effectiveResetTime);
+    const is5HourActiveCountdown = label === "5Hours" && isResetCountdownActive("5Hours", effectiveResetTime, nowMs);
+    const isWeeklyActiveCountdown = label === "Weekly" && isResetCountdownActive("Weekly", effectiveResetTime, nowMs);
+    const isActiveCountdown = is5HourActiveCountdown || isWeeklyActiveCountdown;
+    const displayPercentage = isWeeklyExhausted ? 0 : percentage !== void 0 && isActiveCountdown && percentage >= 99.9999 ? 99.99 : percentage;
+    const pct2 = percentage !== void 0 ? formatQuotaPercentage(percentage, 2, isActiveCountdown) : void 0;
+    const pct1 = percentage !== void 0 ? formatQuotaPercentage(percentage, 1, isActiveCountdown) : void 0;
     const mainText = isWeeklyExhausted ? "0.00%" : pct2 !== void 0 ? `${pct2}%` : "Unavailable";
     let subtextFull = "Waiting for quota data";
     let subtextMedium = "Waiting";
@@ -537,13 +565,6 @@ var IPQuota = (() => {
       subtextMedium = `${pct2}%`;
       subtextShort = `${pct1}%`;
     }
-    let effectiveResetTime = rawResetTime;
-    if (isWeeklyExhausted && pairedWeeklyPrefix) {
-      const pairedResetTime = status[`${pairedWeeklyPrefix}ResetTime`];
-      if (pairedResetTime) {
-        effectiveResetTime = pairedResetTime;
-      }
-    }
     const weeklyExactForPrewarm = pairedWeeklyPrefix ? status[`${pairedWeeklyPrefix}Percentage`] : void 0;
     const weeklyLeftForPrewarm = pairedWeeklyPrefix ? status[`${pairedWeeklyPrefix}TokensLeft`] : void 0;
     const weeklyMaxForPrewarm = pairedWeeklyPrefix ? status[`${pairedWeeklyPrefix}Max`] : void 0;
@@ -551,12 +572,6 @@ var IPQuota = (() => {
     const is5HourAt100 = label === "5Hours" && percentage !== void 0 && percentage >= 99.9999 && !isWeeklyExhausted;
     const is5HourReady = is5HourAt100 && weeklyKnownForPrewarm;
     const isWeeklyAt100 = label === "Weekly" && percentage !== void 0 && percentage >= 99.9999;
-    const resetDate = effectiveResetTime ? new Date(effectiveResetTime) : void 0;
-    const resetEpoch = resetDate && !Number.isNaN(resetDate.getTime()) ? resetDate.getTime() : void 0;
-    const diffMs = resetEpoch !== void 0 ? resetEpoch - Date.now() : void 0;
-    const countdown = formatRefreshCountdown(effectiveResetTime);
-    const is5HourActiveCountdown = label === "5Hours" && diffMs !== void 0 && diffMs > 0 && diffMs < 5 * 3600 * 1e3 - 15 * 60 * 1e3;
-    const isWeeklyActiveCountdown = label === "Weekly" && diffMs !== void 0 && diffMs > 0 && diffMs < 168 * 3600 * 1e3 - 1 * 3600 * 1e3;
     const isPrewarmed = false;
     let refreshFull = "";
     let refreshMedium = "";
@@ -623,7 +638,8 @@ var IPQuota = (() => {
       isWeeklyCapped,
       canPrewarm,
       isReady,
-      isPrewarmed
+      isPrewarmed,
+      isActiveCountdown
     };
   }
   function capacitySummaryEntry(labelFull, labelMedium, labelShort, exactPercentage, left, max) {

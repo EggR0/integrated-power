@@ -9,6 +9,7 @@ import type {
 import type { PlaybookStore } from "./playbookStore";
 
 export const STATUS_TO_CHECKBOX: Record<HubTodoStatus, string> = {
+  analysis_pending: "?",
   needs_clarification: "?",
   ready: " ",
   in_progress: "/",
@@ -137,7 +138,10 @@ export class TodoMarkdownSync {
           item = { ...existing };
           const expectedMark = STATUS_TO_CHECKBOX[item.status] || " ";
 
-          if (options?.direction === "push") {
+          if (item.status === "analysis_pending") {
+            // Analysis is the broker's authority while a judgment is pending.
+            markChar = "?";
+          } else if (options?.direction === "push") {
             // Memory is authoritative: align Markdown checkbox to memory item status
             if (markChar !== expectedMark) {
               markChar = expectedMark;
@@ -155,47 +159,56 @@ export class TodoMarkdownSync {
           }
 
           if (item.title !== rawContent) {
+            const protectedStatus = item.status === "done" || item.status === "in_progress" || item.status === "awaiting_approval";
+            const featureOwned = Array.isArray(item.clarificationAnswers);
             item.title = rawContent;
             item.rawText = rawContent;
             item.updatedAt = new Date().toISOString();
+            if (!protectedStatus && featureOwned) {
+              item.status = "analysis_pending";
+              item.domain = "core";
+              const detectedPrivacy = shared?.classifyDomainAndPrivacy?.(rawContent)?.privacyTier;
+              const privacyRank: Record<string, number> = { workspace_scoped: 1, private_cloud: 2, redacted_cloud: 3, strictly_local: 4 };
+              if (detectedPrivacy && (privacyRank[detectedPrivacy] || 0) > (privacyRank[item.privacyTier] || 0)) {
+                item.privacyTier = detectedPrivacy;
+              }
+              item.category = "general";
+              if (shared?.hasExplicitManualCreditOptIn) item.allowManualCredit = shared.hasExplicitManualCreditOptIn(rawContent);
+              item.ambiguityScore = undefined;
+              item.clarificationQuestions = [];
+              item.clarificationAnswers = [];
+              item.analysisAttempts = 0;
+              item.analysisNextAttemptAt = item.updatedAt;
+              item.analysisCategoryOverride = undefined;
+              markChar = "?";
+            }
           }
         } else {
           // New todo created directly in Markdown file
           const id = `todo-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-          if (shared?.triageTodoItem) {
-            const category = shared.inferCategory ? shared.inferCategory(rawContent) : "general";
-            const pb = options?.playbookStore?.getPlaybook(category);
-            item = shared.triageTodoItem(id, blockId, rawContent, {
-              originChannel: "markdown",
-              playbook: pb,
-              existingStatus: statusFromMd,
-            });
-          } else {
-            const now = new Date().toISOString();
-            item = {
-              id,
-              blockId,
-              title: rawContent,
-              rawText: rawContent,
-              status: statusFromMd,
-              domain: "core",
-              privacyTier: "private_cloud",
-              category: "general",
-              urgencyScore: 0.35,
-              ambiguityScore: 0.2,
-              clarificationQuestions: [],
-              contextNotes: [],
-              allowManualCredit: false,
-              originChannel: "markdown",
-              createdAt: now,
-              updatedAt: now,
-            };
-          }
-
-          if (item.status === "needs_clarification" && markChar === " ") {
-            markChar = "?";
-            fileChanged = true;
-          }
+          const now = new Date().toISOString();
+          const protectedStatus = statusFromMd === "done" || statusFromMd === "in_progress" || statusFromMd === "awaiting_approval";
+          item = {
+            id,
+            blockId,
+            title: rawContent,
+            rawText: rawContent,
+            status: protectedStatus ? statusFromMd : "analysis_pending",
+            domain: "core",
+            privacyTier: shared?.classifyDomainAndPrivacy?.(rawContent)?.privacyTier || "strictly_local",
+            category: "general",
+            urgencyScore: 0,
+            clarificationQuestions: [],
+            clarificationAnswers: [],
+            contextNotes: [],
+            allowManualCredit: shared?.hasExplicitManualCreditOptIn?.(rawContent) ?? false,
+            analysisAttempts: protectedStatus ? undefined : 0,
+            analysisNextAttemptAt: protectedStatus ? undefined : now,
+            originChannel: "markdown",
+            createdAt: now,
+            updatedAt: now,
+          };
+          if (!protectedStatus) markChar = "?";
         }
 
         seenBlockIds.add(blockId);

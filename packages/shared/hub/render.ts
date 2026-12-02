@@ -39,28 +39,28 @@ export function getDomainBadgeInfo(domain: LifeDomain): { label: string; colorSt
     case "private":
       return {
         label: "Private (건강·세무)",
-        colorStyle: "background:#3f1414; color:#fca5a5; border:1px solid #7f1d1d;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-rose) 12%, var(--bg-card)); color:var(--accent-rose); border:1px solid color-mix(in srgb, var(--accent-rose) 38%, var(--border-color));",
       };
     case "relations":
       return {
         label: "Relations (가족·관계)",
-        colorStyle: "background:#3b1130; color:#f472b6; border:1px solid #831843;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-purple) 14%, var(--bg-card)); color:var(--text-main); border:1px solid color-mix(in srgb, var(--accent-purple) 38%, var(--border-color));",
       };
     case "incubate":
       return {
         label: "Incubate (수익·사이드)",
-        colorStyle: "background:#3a200a; color:#fcd34d; border:1px solid #78350f;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-amber) 14%, var(--bg-card)); color:var(--accent-amber-light, var(--accent-amber)); border:1px solid color-mix(in srgb, var(--accent-amber) 38%, var(--border-color));",
       };
     case "collab":
       return {
         label: "Collab (협업·외부)",
-        colorStyle: "background:#0f2744; color:#93c5fd; border:1px solid #1e3a8a;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-emerald) 12%, var(--bg-card)); color:var(--accent-emerald); border:1px solid color-mix(in srgb, var(--accent-emerald) 38%, var(--border-color));",
       };
     case "core":
     default:
       return {
         label: "Core (일상·기본)",
-        colorStyle: "background:#22262e; color:#cbd5e1; border:1px solid #475569;",
+        colorStyle: "background:var(--glass-surface-subtle); color:var(--text-muted); border:1px solid var(--border-subtle);",
       };
   }
 }
@@ -74,26 +74,26 @@ export function getPrivacyTierBadgeInfo(tier: PrivacyTier): { label: string; ico
       return {
         label: "로컬전용 격리 (Strictly Local)",
         icon: "🔒",
-        colorStyle: "background:#1c2d1c; color:#86efac; border:1px solid #166534;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-emerald) 12%, var(--bg-card)); color:var(--accent-emerald); border:1px solid color-mix(in srgb, var(--accent-emerald) 38%, var(--border-color));",
       };
     case "redacted_cloud":
       return {
         label: "가명화 전송 (Redacted Cloud)",
         icon: "🛡️",
-        colorStyle: "background:#312615; color:#fde047; border:1px solid #854d0e;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-amber) 14%, var(--bg-card)); color:var(--accent-amber-light, var(--accent-amber)); border:1px solid color-mix(in srgb, var(--accent-amber) 38%, var(--border-color));",
       };
     case "private_cloud":
       return {
         label: "비공개 클라우드 (Private Cloud)",
         icon: "☁️",
-        colorStyle: "background:#1e293b; color:#94a3b8; border:1px solid #334155;",
+        colorStyle: "background:var(--glass-surface-subtle); color:var(--text-muted); border:1px solid var(--border-subtle);",
       };
     case "workspace_scoped":
     default:
       return {
         label: "워크스페이스 공유 (Workspace Scoped)",
         icon: "👥",
-        colorStyle: "background:#172554; color:#bfdbfe; border:1px solid #1d4ed8;",
+        colorStyle: "background:color-mix(in srgb, var(--accent-purple) 12%, var(--bg-card)); color:var(--text-main); border:1px solid color-mix(in srgb, var(--accent-purple) 38%, var(--border-color));",
       };
   }
 }
@@ -242,177 +242,110 @@ export function renderEcosystemMatrixHtml(ecosystem: EcosystemSnapshot): string 
  */
 export function getTodoStatusInfo(status: HubTodoStatus): { marker: string; label: string; badgeStyle: string } {
   switch (status) {
+    case "analysis_pending":
+      return {
+        marker: "",
+        label: "판별 대기",
+        badgeStyle: "background:color-mix(in srgb, var(--accent-purple) 14%, var(--bg-card)); color:var(--text-main); border:1px solid color-mix(in srgb, var(--accent-purple) 45%, var(--border-color));",
+      };
     case "needs_clarification":
       return {
-        marker: "[?]",
-        label: "모호성 질문 대기",
-        badgeStyle: "background:#451a03; color:#fde047; border:1px solid #ca8a04;",
+        marker: "",
+        label: "추가 질문",
+        badgeStyle: "background:color-mix(in srgb, var(--accent-amber) 16%, var(--bg-card)); color:var(--accent-amber-light, var(--accent-amber)); border:1px solid color-mix(in srgb, var(--accent-amber) 50%, var(--border-color));",
       };
     case "ready":
       return {
-        marker: "[ ]",
-        label: "배당 준비 완료",
-        badgeStyle: "background:#052e16; color:#86efac; border:1px solid #16a34a;",
+        marker: "",
+        label: "배당 준비",
+        badgeStyle: "background:color-mix(in srgb, var(--accent-emerald) 14%, var(--bg-card)); color:var(--accent-emerald); border:1px solid color-mix(in srgb, var(--accent-emerald) 45%, var(--border-color));",
       };
     case "in_progress":
       return {
-        marker: "[/]",
-        label: "진행 중",
-        badgeStyle: "background:#172554; color:#93c5fd; border:1px solid #2563eb;",
+        marker: "",
+        label: "실행 중",
+        badgeStyle: "background:color-mix(in srgb, var(--accent-purple) 15%, var(--bg-card)); color:var(--text-main); border:1px solid color-mix(in srgb, var(--accent-purple) 45%, var(--border-color));",
       };
     case "awaiting_approval":
       return {
-        marker: "[!]",
-        label: "사용자 승인 대기",
-        badgeStyle: "background:#4c0519; color:#fda4af; border:1px solid #e11d48;",
+        marker: "",
+        label: "승인 대기",
+        badgeStyle: "background:color-mix(in srgb, var(--accent-rose) 14%, var(--bg-card)); color:var(--accent-rose); border:1px solid color-mix(in srgb, var(--accent-rose) 45%, var(--border-color));",
       };
     case "done":
     default:
       return {
-        marker: "[x]",
+        marker: "",
         label: "완료",
-        badgeStyle: "background:#1e293b; color:#94a3b8; border:1px solid #475569;",
+        badgeStyle: "background:var(--glass-surface-subtle); color:var(--text-muted); border:1px solid var(--border-subtle);",
       };
   }
 }
 
 /**
- * Renders the Hub Todo List HTML with domain badges, privacy tiers,
- * inline clarification forms, and dispatch triggers.
+ * Renders the Hub Todo List HTML with compact status, unanswered questions,
+ * and explicit dispatch actions.
  */
 export function renderHubTodoListHtml(todos: HubTodoItem[]): string {
   if (!todos || todos.length === 0) {
     return `
-<div class="hub-todo-empty" style="padding:24px; text-align:center; color:#64748b; font-size:13px; font-family:sans-serif; background:#0f172a; border:1px solid #1e293b; border-radius:6px;">
+<div class="hub-todo-empty" style="padding:24px; text-align:center; color:var(--text-muted); font-size:13px; font-family:sans-serif; background:var(--bg-card); border:1px solid var(--border-subtle); border-radius:6px;">
   현재 등록된 Hub Todo 항목이 없습니다.
 </div>`;
   }
 
   let html = `
-<div class="hub-todo-container" style="display:flex; flex-direction:column; gap:12px; font-family:sans-serif; color:#e2e8f0;">`;
+<div class="hub-todo-container" style="display:flex; flex-direction:column; gap:12px; font-family:sans-serif; color:var(--text-main);">`;
 
   for (const todo of todos) {
     const statusInfo = getTodoStatusInfo(todo.status);
-    const domainInfo = getDomainBadgeInfo(todo.domain);
-    const privacyInfo = getPrivacyTierBadgeInfo(todo.privacyTier);
+    const featureOwned = Array.isArray(todo.clarificationAnswers);
+    const questions = Array.isArray(todo.clarificationQuestions) ? todo.clarificationQuestions : [];
+    const answeredIds = new Set((todo.clarificationAnswers || []).filter((answer) => answer.answer?.trim()).map((answer) => answer.id));
+    const unansweredQuestions = questions.filter((question) => !question.answer?.trim() && !answeredIds.has(question.id));
 
     html += `
-  <div class="hub-todo-card" data-todo-id="${escapeHtml(todo.id)}" style="background:#0f172a; border:1px solid #1e293b; border-radius:6px; padding:14px; display:flex; flex-direction:column; gap:10px;">
+  <div class="hub-todo-card" data-todo-id="${escapeHtml(todo.id)}" style="background:var(--bg-card); border:1px solid var(--border-subtle); border-radius:6px; padding:14px; display:flex; flex-direction:column; gap:10px;">
     <!-- Card Header -->
-    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:8px;">
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <span style="font-family:monospace; font-weight:700; font-size:14px; color:#38bdf8;">${statusInfo.marker}</span>
-        <span style="font-size:11px; padding:2px 8px; border-radius:12px; ${statusInfo.badgeStyle}">${escapeHtml(statusInfo.label)}</span>
-        <span style="font-size:11px; padding:2px 8px; border-radius:12px; ${domainInfo.colorStyle}">${escapeHtml(domainInfo.label)}</span>
-        <span style="font-size:11px; padding:2px 8px; border-radius:12px; ${privacyInfo.colorStyle}">${privacyInfo.icon} ${escapeHtml(privacyInfo.label)}</span>
-        ${todo.allowManualCredit ? `<span style="font-size:11px; padding:2px 6px; border-radius:12px; background:#431407; color:#fdba74; border:1px solid #c2410c;">#agya (수동기여 승인)</span>` : ""}
-      </div>
-      <div style="font-size:11px; color:#64748b;">
-        모호성: <strong style="color:${todo.ambiguityScore >= 0.4 ? "#f87171" : "#4ade80"};">${todo.ambiguityScore}</strong> | 긴급도: ${todo.urgencyScore}
-      </div>
+    <div class="hub-todo-heading">
+      <div class="hub-todo-title">${escapeHtml(todo.title)}</div>
+      <span class="hub-todo-status" style="${statusInfo.badgeStyle}">${escapeHtml(statusInfo.label)}</span>
+      ${!featureOwned && (todo.status === "needs_clarification" || todo.status === "analysis_pending") ? `<span class="hub-todo-legacy-label">기존 항목</span>` : ""}
     </div>
 
-    <!-- Title & Raw text -->
-    <div>
-      <div style="font-size:14px; font-weight:600; color:#f8fafc; margin-bottom:4px;">
-        ${escapeHtml(todo.title)}
-      </div>
-      ${todo.rawText !== todo.title ? `<div style="font-size:12px; color:#94a3b8; white-space:pre-wrap; background:#1e293b; padding:6px 10px; border-radius:4px;">${escapeHtml(todo.rawText)}</div>` : ""}
-    </div>`;
+    `;
 
     // Action Section depending on status
-    if (todo.status === "needs_clarification") {
+    if ((todo.status === "needs_clarification" || todo.status === "analysis_pending") && questions.length > 0) {
       html += `
-    <!-- Clarification Questions Section -->
-    <div class="hub-clarification-box" style="background:#1a150b; border:1px solid #854d0e; border-radius:6px; padding:12px; margin-top:4px;">
-      <div style="font-size:12px; font-weight:600; color:#fde047; margin-bottom:8px;">
-        ❓ 자율 대행을 위해 세부 조건 확인이 필요합니다:
-      </div>
-      <div style="display:flex; flex-direction:column; gap:10px;">`;
-
-      for (let i = 0; i < todo.clarificationQuestions.length; i++) {
-        const q = todo.clarificationQuestions[i];
-        const isAnswered = q.answer && q.answer.trim().length > 0;
-
-        html += `
-        <div class="hub-clarification-item" style="font-size:12px;">
-          <div style="color:#f1f5f9; margin-bottom:4px;">
-            <strong>Q${i + 1}.</strong> ${escapeHtml(q.question)}
-          </div>`;
-
-        if (q.options && q.options.length > 0) {
-          html += `
-          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">`;
-          for (const opt of q.options) {
-            html += `
-            <span style="font-size:11px; background:#292524; color:#d6d3d1; border:1px solid #44403c; padding:2px 8px; border-radius:4px;">
-              ${escapeHtml(opt)}
-            </span>`;
-          }
-          html += `
-          </div>`;
-        }
-
-        if (isAnswered) {
-          html += `
-          <div style="background:#14532d; color:#bbf7d0; padding:4px 8px; border-radius:4px; font-size:12px;">
-            ✅ 답변: ${escapeHtml(q.answer)} <span style="font-size:10px; color:#86efac; margin-left:6px;">(${escapeHtml(q.answeredAt || "")})</span>
-          </div>`;
-        } else {
-          html += `
-          <div style="display:flex; gap:6px; margin-top:4px;">
-            <input type="text" class="hub-clarify-input" data-question-id="${escapeHtml(q.id)}" placeholder="세부 내용을 입력하세요..." style="flex:1; background:#0f172a; border:1px solid #475569; color:#f8fafc; padding:6px 10px; border-radius:4px; font-size:12px;" />
-          </div>`;
-        }
-
-        html += `
-        </div>`;
-      }
-
-      html += `
-      </div>
-      <div style="margin-top:12px; display:flex; justify-content:flex-end;">
-        <button class="hub-btn-clarify" data-hub-clarify-id="${escapeHtml(todo.id)}" style="background:#ca8a04; color:#0f172a; font-weight:600; border:none; padding:6px 14px; border-radius:4px; cursor:pointer; font-size:12px;">
-          질문 답변 저장 및 자율 배당 재평가
+    <div class="hub-clarification-summary">
+      ${unansweredQuestions.length ? `추가 질문 ${unansweredQuestions.length}개` : "추가 답변 대기 없음"}
+      ${featureOwned && unansweredQuestions.length ? `<div class="hub-clarification-actions">
+        <button class="hub-btn-clarify" data-hub-clarify-id="${escapeHtml(todo.id)}">
+          추가 질문에 답하기
         </button>
-      </div>
+      </div>` : ""}
     </div>`;
-    } else if (todo.status === "ready") {
+    } else if (todo.status === "ready" && featureOwned) {
       html += `
     <!-- Dispatch Action Section -->
-    <div style="display:flex; justify-content:space-between; align-items:center; background:#052e16; border:1px solid #166534; padding:8px 12px; border-radius:4px;">
-      <span style="font-size:12px; color:#86efac;">
-        요건이 명확합니다. 최적 하네스로 자율 배당할 수 있습니다.
-      </span>
-      <button class="hub-btn-dispatch" data-hub-dispatch-id="${escapeHtml(todo.id)}" style="background:#22c55e; color:#052e16; font-weight:700; border:none; padding:6px 14px; border-radius:4px; cursor:pointer; font-size:12px;">
-        🚀 브로커 자동 배당 실행
+    <div class="hub-todo-action hub-todo-action-ready">
+      <span>판별이 끝났습니다</span>
+      <button class="hub-btn-dispatch" data-hub-dispatch-id="${escapeHtml(todo.id)}">
+        배당 실행
       </button>
     </div>`;
     } else if (todo.status === "in_progress") {
       html += `
     <!-- In Progress Section -->
-    <div style="display:flex; justify-content:space-between; align-items:center; background:#172554; border:1px solid #1e40af; padding:8px 12px; border-radius:4px;">
-      <span style="font-size:12px; color:#bfdbfe;">
-        ⚡ 실행 중인 경로: <strong style="color:#60a5fa;">${escapeHtml(todo.assignedRoute || "자동 라우팅")}</strong>
-        ${todo.linkedBrokerTaskId ? `(Task ID: <code>${escapeHtml(todo.linkedBrokerTaskId)}</code>)` : ""}
-      </span>
-      <span style="font-size:11px; color:#93c5fd;">실행 로그 모니터링 중...</span>
-    </div>`;
+    <div class="hub-todo-action hub-todo-action-progress">작업이 실행 중입니다</div>`;
     } else if (todo.status === "awaiting_approval") {
       html += `
     <!-- Approval Section -->
-    <div style="display:flex; justify-content:space-between; align-items:center; background:#4c0519; border:1px solid #9f1239; padding:8px 12px; border-radius:4px;">
-      <span style="font-size:12px; color:#fecdd3;">
-        작업이 완료 전 사용자 최종 확인/승인을 대기하고 있습니다.
-      </span>
-      <button class="hub-btn-approve" data-hub-approve-id="${escapeHtml(todo.id)}" style="background:#f43f5e; color:#ffffff; font-weight:700; border:none; padding:6px 14px; border-radius:4px; cursor:pointer; font-size:12px;">
-        승인 완료 처리
+    <div class="hub-todo-action hub-todo-action-approval">
+      <button class="hub-btn-approve" data-hub-approve-id="${escapeHtml(todo.id)}">
+        승인 완료
       </button>
-    </div>`;
-    } else if (todo.status === "done") {
-      html += `
-    <div style="font-size:12px; color:#64748b; text-align:right;">
-      완료 일시: ${escapeHtml(todo.updatedAt || todo.createdAt)}
     </div>`;
     }
 

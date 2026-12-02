@@ -27,7 +27,8 @@ export const BROKER_CAPABILITIES = [
   "tasks.read", "tasks.write", "approvals.read", "approvals.userDecision", "tokens.read",
   "providers.external", "quota.prewarm", "quota.prewarm.notifications", "workspaces.read", "runs.read", "metrics.localLlm.read",
   "quota.settings.read", "quota.settings.write", "quota.notifications.claim",
-  "hub.read", "hub.write", "hub.dispatch",
+  "hub.read", "hub.write", "hub.dispatch", "hub.todo.llmTriage",
+  "aiOps.sessions.read",
 ];
 const sharedQuota = require(path.join(__dirname, "shared-quota.js")) as {
   detectRefilledQuotaWindows(previous: unknown, current: unknown, alreadyNotified: Set<string> | readonly string[]): {
@@ -53,6 +54,7 @@ import { PrewarmNotificationEvent } from "./client";
 
 export interface BrokerServerOptions {
   stateRoot?: string;
+  aiOpsStateRoot?: string;
   staticDir?: string;
   tokenStatusReader?: () => Promise<LiveTokenStatus>;
   prewarmDispatcher?: (target: "antigravity" | "argon" | "opus" | "codex", model: string, stateRoot?: string, account?: string) => Promise<{ spawned: boolean; cancelledEarly?: boolean; durationMs?: number; error?: string }>;
@@ -275,6 +277,8 @@ export async function startBrokerServer(
   options: BrokerServerOptions = {},
 ): Promise<BrokerServerHandle> {
   const stateRoot = path.resolve(options.stateRoot ?? resolveIntegratedPowerStateRoot());
+  const aiOpsStateRoot = path.resolve(options.aiOpsStateRoot ?? process.env.INTEGRATED_POWER_AI_OPS_STATE_ROOT ??
+    (process.platform === "win32" ? "D:\\Workspace\\ai-ops\\state" : path.join(stateRoot, "ai-ops")));
   const staticDir = resolveStaticDirectory(options.staticDir);
   const hubController = broker.hubController ?? new HubController(stateRoot, broker);
   if (!broker.hubController) broker.hubController = hubController;
@@ -287,6 +291,7 @@ export async function startBrokerServer(
   let serverClosed = false;
   let lastLoggedAuthState = "";
   let lastLoggedMissingGroupsKey = "";
+  const recentRouteErrors = new Map<string, number>();
   const serverClosedRef = { closed: false };
   let nextPrewarmSeqId = 1;
   const prewarmConsumerCursors = new Map<string, number>();
@@ -336,7 +341,7 @@ export async function startBrokerServer(
         await previousQueue;
         try {
           const tokenStatus = await readTokenStatus() as unknown as Record<string, unknown>;
-          const prior = readQuotaNotificationState(quotaNotificationStatePath);
+          const prior = readQuotaNotificationState(quotaNotificationStatePath, stateRoot);
           const detected = sharedQuota.detectRefilledQuotaWindows(prior?.previous, tokenStatus, prior?.notifiedIds ?? []);
           const settings = quotaSettingsStore.get();
           const notifications = settings.initialized && settings.settings.notifyOnFull
@@ -439,6 +444,18 @@ export async function startBrokerServer(
         }
         const parsed = sharedTelemetry.parseLocalLlmMetricsCsv(text);
         return send(response, 200, { ok: true, metrics: parsed.metrics, parseErrors: parsed.parseErrors, errors: parsed.parseErrors, source: "canonical-state", workspaceId: scope.workspaceId });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/ai-ops/sessions") {
+        if (origin && !isTrustedAiOpsOrigin(origin)) {
+          response.removeHeader("Access-Control-Allow-Origin");
+          return send(response, 403, { ok: false, errors: ["AI Ops session projection is available only to the local application."], sessions: [] });
+        }
+        if (url.searchParams.has("workspaceId") || url.searchParams.has("workspacePath")) {
+          const scope = await resolveWorkspaceScope(url, stateRoot);
+          if ("error" in scope) return send(response, scope.status, { ok: false, errors: [scope.error], sessions: [], workspaceId: scope.workspaceId });
+          return send(response, 200, { ...readAiOpsSessions(aiOpsStateRoot, broker, scope.workspaceId), workspaceId: scope.workspaceId });
+        }
+        return send(response, 200, await readAiOpsSessions(aiOpsStateRoot, broker));
       }
       if (request.method === "GET" && url.pathname === "/v1/logs") {
         const requestedLines = Number.parseInt(url.searchParams.get("lines") ?? "160", 10);
@@ -810,7 +827,14 @@ export async function startBrokerServer(
         return send(response, 409, { error: error.message, currentRevision: error.currentRevision, task: taskId ? broker.getTask(decodeURIComponent(taskId)) : undefined });
       }
       const errMsg = error instanceof Error ? error.message : String(error);
-      appendBrokerLog(stateRoot, `[BROKER] Route error ${request.method ?? "GET"} ${request.url ?? "/"}: ${errMsg}`);
+      const routePath = request.url ?? "/";
+      const errKey = `${request.method ?? "GET"} ${routePath}|${errMsg}`;
+      const nowMs = Date.now();
+      const prevLoggedAt = recentRouteErrors.get(errKey) ?? 0;
+      if (nowMs - prevLoggedAt >= 60_000) {
+        recentRouteErrors.set(errKey, nowMs);
+        appendBrokerLog(stateRoot, `[BROKER] Route error ${request.method ?? "GET"} ${routePath}: ${errMsg}`);
+      }
       const tooLarge = error instanceof RequestBodyTooLargeError;
       return send(response, tooLarge ? 413 : 400, { error: errMsg });
     }
@@ -930,16 +954,20 @@ function extractQuotaSnapshot(
   const acctData = account && accountsMap && typeof accountsMap === "object" && !Array.isArray(accountsMap)
     ? accountsMap[account]
     : undefined;
-  const pools = Array.isArray(acctData?.quotaPools)
-    ? acctData.quotaPools
+  const pools = acctData
+    ? (Array.isArray(acctData.quotaPools) ? acctData.quotaPools : [])
     : (Array.isArray((status as any).quotaPools) ? (status as any).quotaPools : []);
   const pool = windowType === "weekly"
     ? pools.find((p: any) => p?.id === `${target}.weekly` || (p?.provider === (target === "opus" ? "anthropic" : target) && p?.windowDurationMins === 10080))
     : pools.find((p: any) => p?.id === `${target}.5h` || p?.id === `${target}.default` || (p?.provider === (target === "opus" ? "anthropic" : target) && p?.windowDurationMins === 300));
 
-  const pct = windowType === "weekly"
-    ? (acctData ? quotaPercentageOrUndefined(acctData[`${weeklyTarget}Percentage`]) : undefined) ?? (pool ? quotaPercentageOrUndefined(pool.remainingPercentage) : undefined) ?? quotaPercentageOrUndefined((status as any)[`${weeklyTarget}Percentage`])
-    : (acctData ? quotaPercentageOrUndefined(acctData[`${target}Percentage`]) : undefined) ?? (pool ? quotaPercentageOrUndefined(pool.remainingPercentage) : undefined) ?? quotaPercentageOrUndefined((status as any)[`${target}Percentage`]);
+  const pct = acctData
+    ? (windowType === "weekly"
+      ? quotaPercentageOrUndefined(acctData[`${weeklyTarget}Percentage`]) ?? (pool ? quotaPercentageOrUndefined(pool.remainingPercentage) : undefined)
+      : quotaPercentageOrUndefined(acctData[`${target}Percentage`]) ?? (pool ? quotaPercentageOrUndefined(pool.remainingPercentage) : undefined))
+    : (windowType === "weekly"
+      ? (pool ? quotaPercentageOrUndefined(pool.remainingPercentage) : undefined) ?? quotaPercentageOrUndefined((status as any)[`${weeklyTarget}Percentage`])
+      : (pool ? quotaPercentageOrUndefined(pool.remainingPercentage) : undefined) ?? quotaPercentageOrUndefined((status as any)[`${target}Percentage`]));
 
   const resetStr = windowType === "weekly"
     ? (acctData ? (acctData[`${weeklyTarget}ResetTime`] || pool?.resetTime) : ((status as any)[`${weeklyTarget}ResetTime`] || pool?.resetTime))
@@ -1102,8 +1130,8 @@ async function executePrewarmRequest(
     return { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: resolved.target, targetModel: resolved.model, account: resolvedAccount, error: "Automatic prewarm is not armed for this target." } };
   }
 
-  const pools = Array.isArray(accountData?.quotaPools)
-    ? accountData.quotaPools
+  const pools = accountData
+    ? (Array.isArray(accountData.quotaPools) ? accountData.quotaPools : [])
     : (Array.isArray((liveStatus as any).quotaPools) ? (liveStatus as any).quotaPools : []);
   const fivePool = pools.find((pool: any) => pool?.id === `${prefix}.5h` || pool?.id === `${prefix}.default` || (pool?.provider === (prefix === "opus" ? "anthropic" : prefix) && pool?.windowDurationMins === 300));
   const weeklyPool = pools.find((pool: any) => pool?.id === `${prefix}.weekly` || (pool?.provider === (prefix === "opus" ? "anthropic" : prefix) && pool?.windowDurationMins === 10080));
@@ -1375,6 +1403,7 @@ function writePrewarmState(filePath: string, state: PersistedPrewarmArbitration)
 function trimTextFileToTail(filePath: string, maxBytes: number, keepBytes: number): void {
   const stat = fs.statSync(filePath);
   if (stat.size <= maxBytes) return;
+  let trimmed: string;
   const fd = fs.openSync(filePath, "r");
   try {
     const readLen = Math.min(keepBytes, stat.size);
@@ -1382,13 +1411,13 @@ function trimTextFileToTail(filePath: string, maxBytes: number, keepBytes: numbe
     fs.readSync(fd, buf, 0, readLen, stat.size - readLen);
     const text = buf.toString("utf8");
     const firstNl = text.indexOf("\n");
-    const trimmed = firstNl >= 0 ? text.slice(firstNl + 1) : text;
-    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, trimmed, "utf8");
-    fs.renameSync(tmp, filePath);
+    trimmed = firstNl >= 0 ? text.slice(firstNl + 1) : text;
   } finally {
     fs.closeSync(fd);
   }
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, trimmed, "utf8");
+  fs.renameSync(tmp, filePath);
 }
 
 async function readTailLogLines(filePath: string, maxLines: number, maxReadBytes = 256 * 1024): Promise<string[]> {
@@ -1486,76 +1515,78 @@ function resolveBrokerScript(scriptName: string): string | undefined {
   return candidates.find((candidate): candidate is string => Boolean(candidate && fs.existsSync(candidate)));
 }
 
-async function readLiveDefaultAgyAccountEmail(stateRoot?: string): Promise<string | undefined> {
-  const readScript = resolveBrokerScript("read-agy-credential.ps1");
-  if (!readScript) {
-    appendBrokerLog(stateRoot, `[PREWARM] read-agy-credential.ps1 not found in broker asset paths.`);
-    return undefined;
-  }
+function execFileUtf8(file: string, args: string[], timeout = 10000): Promise<string | undefined> {
   return new Promise((resolve) => {
     cp.execFile(
-      "powershell.exe",
-      [
-        "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-        "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", "gemini:antigravity",
-      ],
-      { windowsHide: true, maxBuffer: 1024 * 1024, timeout: 10000 },
+      file,
+      args,
+      { windowsHide: true, maxBuffer: 1024 * 1024, timeout },
       (error, stdout) => {
         if (error || !stdout) {
           resolve(undefined);
           return;
         }
-        try {
-          const parsed = JSON.parse(String(stdout).replace(/^\uFEFF/, ""));
-          const email = typeof parsed?.id_token_email === "string" ? parsed.id_token_email.trim() : "";
-          resolve(email || undefined);
-        } catch {
-          resolve(undefined);
-        }
+        resolve(String(stdout).replace(/^\uFEFF/, "").trim() || undefined);
       },
     );
   });
 }
 
-async function switchAgyAccount(
-  targetAccount: string,
-  stateRoot?: string,
-): Promise<{ ok: boolean; error?: string }> {
-  if (targetAccount.includes("project-")) {
-    return { ok: true };
-  }
-  const switchScript = resolveBrokerScript("switch-agy-account.ps1");
-  if (!switchScript) {
-    const err = "switch-agy-account.ps1 not found in broker asset paths.";
-    appendBrokerLog(stateRoot, `[PREWARM] ${err}`);
-    return { ok: false, error: err };
-  }
-  appendBrokerLog(stateRoot, `[PREWARM] Switching agy credential target to ${targetAccount}`);
-  return new Promise((resolve) => {
-    const ps = cp.spawn("powershell.exe", [
+async function readAccountCredentialJson(targetAccount: string, stateRoot?: string): Promise<string | undefined> {
+  const readScript = resolveBrokerScript("read-agy-credential.ps1");
+  const expectedEmail = targetAccount.toLowerCase();
+
+  if (readScript) {
+    const specificRaw = await execFileUtf8("powershell.exe", [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-      "-ExecutionPolicy", "Bypass", "-File", switchScript, "-Email", targetAccount,
-    ], {
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const outChunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    ps.stdout?.on("data", (chunk) => outChunks.push(chunk));
-    ps.stderr?.on("data", (chunk) => errChunks.push(chunk));
-    ps.once("close", (code) => {
-      if (code === 0) {
-        resolve({ ok: true });
-      } else {
-        const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
-        const stdoutText = Buffer.concat(outChunks).toString("utf8").trim();
-        const message = stderrText || stdoutText || `switch-agy-account.ps1 exited with code ${code}`;
-        appendBrokerLog(stateRoot, `[PREWARM] Failed to switch agy credential target to ${targetAccount}: ${message.slice(0, 240)}`);
-        resolve({ ok: false, error: message });
-      }
-    });
-    ps.once("error", (error) => resolve({ ok: false, error: error.message }));
-  });
+      "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", `gemini:antigravity:${targetAccount}`,
+    ]);
+    if (specificRaw) {
+      try {
+        const parsed = JSON.parse(specificRaw);
+        if (parsed?.token) return specificRaw;
+      } catch {}
+    }
+
+    const defaultRaw = await execFileUtf8("powershell.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+      "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", "gemini:antigravity",
+    ]);
+    if (defaultRaw) {
+      try {
+        const parsed = JSON.parse(defaultRaw);
+        const email = typeof parsed?.id_token_email === "string" ? parsed.id_token_email.trim().toLowerCase() : "";
+        if (parsed?.token && email === expectedEmail) return defaultRaw;
+      } catch {}
+    }
+  } else {
+    appendBrokerLog(stateRoot, `[PREWARM] read-agy-credential.ps1 not found in broker asset paths.`);
+  }
+
+  const extractScript = resolveBrokerScript("extract-ide-auth.py");
+  if (extractScript) {
+    const extractedRaw = await execFileUtf8("python", [extractScript]);
+    if (extractedRaw) {
+      try {
+        const authObj = JSON.parse(extractedRaw);
+        const email = typeof authObj?.email === "string" ? authObj.email.trim().toLowerCase() : "";
+        if (email === expectedEmail && (authObj?.access_token || authObj?.refresh_token)) {
+          return JSON.stringify({
+            token: {
+              access_token: authObj.access_token,
+              refresh_token: authObj.refresh_token,
+              token_type: "Bearer",
+              expiry: new Date(Date.now() + 3600_000).toISOString(),
+            },
+            auth_method: "consumer",
+            id_token_email: targetAccount,
+          });
+        }
+      } catch {}
+    }
+  }
+
+  return undefined;
 }
 
 function killProcessTreeWindows(pid: number | undefined): void {
@@ -1578,27 +1609,26 @@ async function runAgyPrewarmWithAccount(
   stateRoot?: string,
 ): Promise<{ spawned: boolean; cancelledEarly?: boolean; durationMs?: number; error?: string }> {
   const isProject = targetAccount.includes("project-");
-  let baselineLiveEmail: string | undefined;
-  let needsContextSwitch = false;
+  let isolatedHome: string | undefined;
 
   try {
+    let isolatedRoamingDir: string | undefined;
     if (!isProject) {
-      baselineLiveEmail = await readLiveDefaultAgyAccountEmail(stateRoot);
-      needsContextSwitch = !baselineLiveEmail || baselineLiveEmail.toLowerCase() !== targetAccount.toLowerCase();
-      if (needsContextSwitch) {
-        appendBrokerLog(stateRoot, `[PREWARM] [ScopedContextLock] Acquiring temporary credential context for ${targetAccount} (live baseline: ${baselineLiveEmail ?? "none"})`);
-        if (baselineLiveEmail) {
-          AgyQuotaClient.setPrewarmBaselineOverride(baselineLiveEmail);
-        }
-        const switched = await switchAgyAccount(targetAccount, stateRoot);
-        if (!switched.ok) {
-          return {
-            spawned: false,
-            durationMs: Date.now() - startedAt,
-            error: switched.error || `Failed to switch Antigravity credential to ${targetAccount}.`,
-          };
-        }
+      const credJson = await readAccountCredentialJson(targetAccount, stateRoot);
+      if (!credJson) {
+        return {
+          spawned: false,
+          durationMs: Date.now() - startedAt,
+          error: `Account credentials for '${targetAccount}' not found.`,
+        };
       }
+      isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "ip-prewarm-home-"));
+      const isolatedCliDir = path.join(isolatedHome, ".gemini", "antigravity-cli");
+      isolatedRoamingDir = path.join(isolatedHome, "AppData", "Roaming");
+      fs.mkdirSync(isolatedCliDir, { recursive: true });
+      fs.mkdirSync(isolatedRoamingDir, { recursive: true });
+      fs.writeFileSync(path.join(isolatedCliDir, "antigravity-oauth-token"), credJson, { encoding: "utf8", mode: 0o600 });
+      appendBrokerLog(stateRoot, `[PREWARM] [IsolatedTokenStorage] Running ${target} prewarm for ${targetAccount} in isolated temp home (live Windows credentials untouched)`);
     }
 
     const agyBin = (process.platform === "win32" && process.env.LOCALAPPDATA && fs.existsSync(path.join(process.env.LOCALAPPDATA, "agy", "bin", "agy.exe")) ? path.join(process.env.LOCALAPPDATA, "agy", "bin", "agy.exe") : undefined)
@@ -1615,7 +1645,7 @@ async function runAgyPrewarmWithAccount(
       "--effort", "low",
       "--disable-slash-commands",
       "--output-format", "stream-json",
-      "--print-timeout", "25s",
+      "--print-timeout", "60s",
     ];
     const envVars: NodeJS.ProcessEnv = { ...process.env };
     delete envVars.AGY_ACCOUNT;
@@ -1627,6 +1657,12 @@ async function runAgyPrewarmWithAccount(
       delete envVars.GOOGLE_GENAI_USE_VERTEXAI;
       delete envVars.GOOGLE_CLOUD_PROJECT;
       envVars.AGY_ADC_AUTH = "0";
+      if (isolatedHome && isolatedRoamingDir) {
+        envVars.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+        envVars.USERPROFILE = isolatedHome;
+        envVars.HOME = isolatedHome;
+        envVars.APPDATA = isolatedRoamingDir;
+      }
     }
 
     appendBrokerLog(stateRoot, `[PREWARM] Spawning agy direct (no-console): "${agyBin}" -p "${PREWARM_ENGLISH_PROMPT}" --model "${model}" --effort low --output-format stream-json (target=${target}, account=${targetAccount})`);
@@ -1703,10 +1739,10 @@ async function runAgyPrewarmWithAccount(
       const maxWaitTimer = setTimeout(() => {
         if (!cancelled) {
           killProcessTreeWindows(proc.pid);
-          appendBrokerLog(stateRoot, `[PREWARM] agy CLI timed out after 25s for ${target}.`);
+          appendBrokerLog(stateRoot, `[PREWARM] agy CLI timed out after 60s for ${target}.`);
           waitCloseThenFinish({ spawned: turnAccepted, error: turnAccepted ? undefined : "agy CLI timed out before model response started." });
         }
-      }, 25000);
+      }, 60000);
       proc.once("error", (error) => {
         procClosed = true;
         clearTimeout(maxWaitTimer);
@@ -1727,21 +1763,9 @@ async function runAgyPrewarmWithAccount(
       });
     });
   } finally {
-    if (needsContextSwitch && baselineLiveEmail) {
-      try {
-        appendBrokerLog(stateRoot, `[PREWARM] [ScopedContextLock] Restoring baseline agy credential target to ${baselineLiveEmail}`);
-        const restored = await switchAgyAccount(baselineLiveEmail, stateRoot);
-        if (restored.ok) {
-          appendBrokerLog(stateRoot, `[PREWARM] [ScopedContextLock] Baseline agy credential successfully restored to ${baselineLiveEmail}`);
-        } else {
-          appendBrokerLog(stateRoot, `[PREWARM] [ScopedContextLock] Failed to restore baseline agy credential to ${baselineLiveEmail}: ${restored.error}`);
-        }
-      } catch (restoreErr) {
-        appendBrokerLog(stateRoot, `[PREWARM] [ScopedContextLock] Failed to restore baseline agy credential to ${baselineLiveEmail}: ${restoreErr}`);
-      }
+    if (isolatedHome) {
+      try { fs.rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
     }
-    AgyQuotaClient.setPrewarmBaselineOverride(undefined);
-    AgyQuotaClient.clearCredentialCache();
   }
 }
 
@@ -1914,6 +1938,109 @@ function send(response: http.ServerResponse, status: number, value: unknown): vo
   response.end(JSON.stringify(value));
 }
 
+function readAiOpsSessions(stateRoot: string, broker: IntegratedPowerBroker, workspaceId?: string): Record<string, unknown> {
+  const statePath = path.join(stateRoot, "processed_sessions.json");
+  let snapshot: { sessions?: Record<string, any> } = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object") snapshot = parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, sessions: [], errors: ["AI Ops session state is unreadable."], source: "ai-ops-state" };
+    }
+  }
+  const legacyNeedsTerminal = new Set<string>();
+  try {
+    const queue = fs.readFileSync(path.join(stateRoot, "pending_queue.jsonl"), "utf8");
+    for (const line of queue.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const item = JSON.parse(line);
+        if (item?.phase === "finished" && item?.record?.session_id && !item?.record?.terminal_id) {
+          legacyNeedsTerminal.add(String(item.record.session_id));
+        }
+      } catch { /* Keep malformed queue details out of the public projection. */ }
+    }
+  } catch { /* Pending queue is optional for status display. */ }
+
+  const sessions = Object.entries(snapshot.sessions ?? {}).filter(([sessionId]) => /^[a-f0-9]{32}$/.test(sessionId)).map(([sessionId, raw]) => {
+    const item = raw && typeof raw === "object" ? raw : {};
+    if (workspaceId) {
+      if (typeof item.project_dir !== "string") return undefined;
+      try { if (eggRWorkspaceId(item.project_dir) !== workspaceId) return undefined; }
+      catch { return undefined; }
+    }
+    const nativeId = typeof item.native_id === "string" ? item.native_id : undefined;
+    const provider = typeof item.provider === "string" ? item.provider : "unknown";
+    const linkedTask = nativeId ? broker.listTasks().find((task) =>
+      task.linkedConversationId === nativeId && task.linkedProvider === provider) : undefined;
+    const inFlight = linkedTask ? broker.isTaskWorkInFlight(linkedTask.id) : false;
+    const approvalWaiting = linkedTask?.status === "awaiting_approval";
+    const brokerTerminal = linkedTask && ["completed", "failed", "cancelled"].includes(linkedTask.status) && !inFlight
+      ? { id: `${linkedTask.id}:${linkedTask.revision}:${linkedTask.status}`, at: linkedTask.updatedAt, reason: linkedTask.status }
+      : undefined;
+    const nativeTerminal = item.terminal_id && item.terminal_at
+      ? { id: String(item.terminal_id), at: String(item.terminal_at), reason: String(item.terminal_reason ?? "") }
+      : undefined;
+    let auditStatus = typeof item.review_status === "string" ? item.review_status : "termination_unconfirmed";
+    if (legacyNeedsTerminal.has(sessionId)) auditStatus = "requires_fresh_terminal";
+    if (linkedTask && (inFlight || approvalWaiting || linkedTask.status === "running")) auditStatus = approvalWaiting ? "broker_approval_waiting" : "broker_running";
+    else if (linkedTask && !brokerTerminal && !["failed", "cancelled", "completed"].includes(linkedTask.status)) auditStatus = "broker_not_terminal";
+    else if (brokerTerminal && item.reviewed_terminal_id !== brokerTerminal.id) auditStatus = "broker_terminal_awaiting_audit";
+
+    let reviewSummary: Record<string, unknown> | undefined;
+    const effectiveTerminal = brokerTerminal ?? nativeTerminal;
+    const terminalId = effectiveTerminal?.id;
+    if (terminalId && item.reviewed_terminal_id === terminalId) {
+      const suffix = crypto.createHash("sha256").update(terminalId).digest("hex").slice(0, 12);
+      try {
+        const result = JSON.parse(fs.readFileSync(path.join(stateRoot, "results", `${sessionId}-finished-${suffix}.json`), "utf8"));
+        reviewSummary = {
+          review_date: result.review_date,
+          should_save: result.should_save === true,
+          task_type: typeof result.task_type === "string" ? sanitizeAiOpsText(result.task_type, 100) : undefined,
+          has_mistake: result.has_mistake === true,
+          mistake: typeof result.mistake === "string" ? sanitizeAiOpsText(result.mistake, 1200) : undefined,
+          prevention: typeof result.prevention === "string" ? sanitizeAiOpsText(result.prevention, 1200) : undefined,
+          knowledge: Array.isArray(result.knowledge) ? result.knowledge.slice(0, 3).map((value: unknown) => sanitizeAiOpsText(String(value), 500)) : [],
+        };
+      } catch { /* Result summaries are optional; never expose raw session data. */ }
+    }
+    return {
+      session_id: sessionId,
+      native_id: nativeId,
+      provider,
+      tool: typeof item.tool === "string" ? item.tool : "Unknown",
+      model: typeof item.model === "string" || Array.isArray(item.model) ? item.model : null,
+      project_name: typeof item.project_dir === "string" ? path.basename(item.project_dir) : null,
+      started_at: item.started_at ?? null,
+      last_activity_at: item.last_activity_at ?? null,
+      native_terminal: nativeTerminal,
+      broker_terminal: brokerTerminal,
+      audit_status: auditStatus,
+      audit_eligible: Boolean((nativeTerminal || brokerTerminal) && !inFlight && !approvalWaiting && (!linkedTask || Boolean(brokerTerminal))),
+      linked_task_id: linkedTask?.id,
+      linked_task_status: linkedTask?.status,
+      review_summary: reviewSummary,
+    };
+  }).filter((session): session is NonNullable<typeof session> => Boolean(session));
+  return { ok: true, sessions, errors: [], source: "ai-ops-state" };
+}
+
+function sanitizeAiOpsText(value: string, maxLength: number): string {
+  return value
+    .replace(/(api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[redacted]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9]{12,}\b/g, "sk-[redacted]")
+    .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, "[private-key redacted]")
+    .slice(0, maxLength);
+}
+
+function isTrustedAiOpsOrigin(origin: string): boolean {
+  if (origin === "tauri://localhost" || origin === "http://tauri.localhost" || origin === "https://tauri.localhost") return true;
+  return /^https?:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(origin);
+}
+
 type WorkspaceScope = { workspaceId: string; storagePath: string; workspacePath?: string };
 type WorkspaceScopeError = { status: number; error: string; workspaceId?: string };
 
@@ -1981,12 +2108,18 @@ function pathIsInside(candidate: string, root: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function brokerVersion(): string {
+function resolveLoadedBrokerVersion(): string {
   try {
     const value = JSON.parse(fs.readFileSync(path.join(__dirname, "broker-manifest.json"), "utf8"));
-    if (typeof value.brokerVersion === "string") return value.brokerVersion;
+    if (typeof value.brokerVersion === "string" && value.brokerVersion.trim()) return value.brokerVersion;
   } catch { /* compiled extension may be running before its manifest is written */ }
   try { return String(require("../../package.json").version); } catch { return process.env.INTEGRATED_POWER_BROKER_VERSION || "unknown"; }
+}
+
+const LOADED_BROKER_VERSION = resolveLoadedBrokerVersion();
+
+function brokerVersion(): string {
+  return LOADED_BROKER_VERSION;
 }
 
 function errorMessage(error: unknown): string {
@@ -2045,7 +2178,7 @@ async function readJson(request: http.IncomingMessage, maxBytes = 1024 * 1024): 
 
 interface QuotaNotificationState { previous: Record<string, unknown>; notifiedIds: string[]; }
 
-function readQuotaNotificationState(filePath: string): QuotaNotificationState | undefined {
+function readQuotaNotificationState(filePath: string, stateRoot?: string): QuotaNotificationState | undefined {
   try {
     const value = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<QuotaNotificationState>;
     if (!value.previous || typeof value.previous !== "object" || !Array.isArray(value.notifiedIds) || value.notifiedIds.some((id) => typeof id !== "string")) {
@@ -2054,13 +2187,22 @@ function readQuotaNotificationState(filePath: string): QuotaNotificationState | 
     return { previous: value.previous as Record<string, unknown>, notifiedIds: value.notifiedIds as string[] };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw new Error(`Quota notification state is corrupt at ${filePath}; preserved without overwrite: ${error instanceof Error ? error.message : String(error)}`);
+    const backupPath = `${filePath}.corrupt-${Date.now()}.bak`;
+    try { fs.renameSync(filePath, backupPath); } catch {}
+    appendBrokerLog(stateRoot, `[BROKER] Quarantined corrupt quota notification state (${path.basename(backupPath)}); resetting baseline: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
   }
 }
 
 function writeQuotaNotificationState(filePath: string, state: QuotaNotificationState): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(temporaryPath, JSON.stringify(state), { mode: 0o600 });
+  const fd = fs.openSync(temporaryPath, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(state), "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(temporaryPath, filePath);
 }

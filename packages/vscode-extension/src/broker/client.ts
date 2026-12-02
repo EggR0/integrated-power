@@ -1,6 +1,6 @@
 import * as http from "http";
 import { ApprovalCommandInput, ApprovalRequest, CreateTaskInput, DelegateTaskInput, TaskEnvelope, TaskEvent } from "./protocol";
-import { LocalLlmMetric, RunSummary } from "../types";
+import { AiOpsSessionSummary, LocalLlmMetric, RunSummary } from "../types";
 import { QuotaSettings, QuotaSettingsWrite } from "./quotaSettingsStore";
 
 export interface WorkspaceScope {
@@ -40,6 +40,14 @@ export interface LocalLlmMetricsResult {
   ok: boolean;
   metrics: LocalLlmMetric[];
   parseErrors?: string[];
+  errors: string[];
+  source?: string;
+  workspaceId?: string;
+}
+
+export interface AiOpsSessionsResult {
+  ok: boolean;
+  sessions: AiOpsSessionSummary[];
   errors: string[];
   source?: string;
   workspaceId?: string;
@@ -174,6 +182,11 @@ export class BrokerClient {
   public async listTasks(scope: WorkspaceScope): Promise<TasksResult> {
     await this.requireCapability("tasks.read");
     return this.request("GET", `/v1/tasks${scopeQuery(scope)}`);
+  }
+
+  public async listAiOpsSessions(scope?: WorkspaceScope): Promise<AiOpsSessionsResult> {
+    await this.requireCapability("aiOps.sessions.read");
+    return this.request("GET", `/v1/ai-ops/sessions${scope ? scopeQuery(scope) : ""}`);
   }
 
   public async getTaskDetails(taskId: string, scope: WorkspaceScope): Promise<TaskDetailsResult> {

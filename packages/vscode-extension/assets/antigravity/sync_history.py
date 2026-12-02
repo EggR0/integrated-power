@@ -20,7 +20,8 @@ import shutil
 import time
 import re
 import argparse
-from datetime import datetime
+from pathlib import Path
+from datetime import datetime, timezone
 
 # Ensure stdout uses utf-8
 if sys.stdout.encoding != 'utf-8':
@@ -142,6 +143,224 @@ def should_migrate_uri(uri, target_ws):
             return True
     return False
 
+def read_session_metadata(db_path, strict=False):
+    """Read Antigravity session metadata using a read-only SQLite connection."""
+    metadata = {'trajectory_id': None, 'step_count': 0, 'workspace_uri': None, 'source': None}
+    if not db_path:
+        return metadata
+    if not os.path.isfile(db_path):
+        if strict:
+            raise OSError('Antigravity conversation database disappeared during read.')
+        return metadata
+    db_uri = Path(db_path).resolve().as_uri() + '?mode=ro'
+    conn = None
+    try:
+        conn = sqlite3.connect(db_uri, uri=True, timeout=2)
+        conn.execute('PRAGMA query_only=ON')
+        c = conn.cursor()
+        c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='trajectory_meta'")
+        if c.fetchone():
+            c.execute('PRAGMA table_info(trajectory_meta)')
+            columns = {row[1] for row in c.fetchall()}
+            wanted = [name for name in ('trajectory_id', 'source') if name in columns]
+            if wanted:
+                c.execute('SELECT ' + ','.join(wanted) + ' FROM trajectory_meta LIMIT 1')
+                row = c.fetchone()
+                if row:
+                    values = dict(zip(wanted, row))
+                    metadata.update({key: values.get(key) for key in ('trajectory_id', 'source')})
+        c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='steps'")
+        if c.fetchone():
+            c.execute('SELECT count(*) FROM steps')
+            metadata['step_count'] = c.fetchone()[0]
+        c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'")
+        if c.fetchone():
+            c.execute('SELECT data FROM trajectory_metadata_blob WHERE id=?', ('main',))
+            row = c.fetchone()
+            if row and row[0]:
+                blob = row[0]
+                fields = parse_protobuf(blob)
+                primary = None
+                for descriptor in _proto_bytes(fields, 1):
+                    primary = _proto_text(parse_protobuf(descriptor), 2)
+                    if primary:
+                        break
+                fallback = None
+                for descriptor in _proto_bytes(fields, 7):
+                    direct = descriptor.decode('utf-8', errors='replace')
+                    if direct.startswith('file:///'):
+                        fallback = direct
+                    else:
+                        fallback = _proto_text(parse_protobuf(descriptor), 1)
+                    if fallback:
+                        break
+                extracted = primary or fallback
+                if not extracted:
+                    # Preserve compatibility with older minimal stubs that stored
+                    # only a raw URI rather than the encoded metadata envelope.
+                    uris = re.findall(rb'file:///[^\x00-\x1f\x22\x27\x3c\x3e\x7f-\xff]+', blob)
+                    extracted = uris[0].decode('latin1', errors='ignore') if uris else None
+                if extracted:
+                    metadata['workspace_uri'] = normalize_uri(extracted)
+    except (sqlite3.Error, OSError):
+        if strict:
+            raise
+        pass
+    finally:
+        if conn:
+            conn.close()
+    return metadata
+
+def _proto_bytes(fields, number):
+    return [value for field, wire, value in fields if field == number and wire == 2]
+
+def _proto_varint(fields, number):
+    return next((value for field, wire, value in fields if field == number and wire == 0), None)
+
+def _proto_text(fields, number):
+    value = next(iter(_proto_bytes(fields, number)), None)
+    return value.decode('utf-8', errors='replace') if value else None
+
+def _nested(fields, number):
+    merged = []
+    for value in _proto_bytes(fields, number):
+        merged.extend(parse_protobuf(value))
+    return merged
+
+def _step_time(metadata_blob):
+    try:
+        outer = parse_protobuf(metadata_blob or b'')
+        stamp = _nested(outer, 1)
+        seconds = _proto_varint(stamp, 1)
+        nanos = _proto_varint(stamp, 2) or 0
+        if seconds is None:
+            return None
+        return datetime.fromtimestamp(seconds + nanos / 1_000_000_000, timezone.utc).isoformat().replace('+00:00', 'Z')
+    except (OverflowError, OSError, ValueError, TypeError):
+        return None
+
+def _step_model(model_blob):
+    try:
+        outer = parse_protobuf(model_blob or b'')
+        generation = _nested(outer, 1)
+        base_model = _proto_text(generation, 19)
+        generation_enum = _nested(generation, 20)
+        enum_value = _proto_text(generation_enum, 2)
+        if enum_value is None:
+            numeric_enum = _proto_varint(generation_enum, 2)
+            enum_value = str(numeric_enum) if numeric_enum is not None else None
+        full_model = _proto_text(_nested(outer, 3), 28)
+        # Keep the raw enum beside exact model strings; an enum is not enough to
+        # attribute a configured model/reasoning variant without contextual data.
+        return base_model, enum_value, full_model
+    except (ValueError, TypeError):
+        return None, None, None
+
+def _step_error(error_blob, status):
+    text = None
+    if error_blob:
+        try:
+            fields = parse_protobuf(error_blob)
+            text = _proto_text(fields, 2) or _proto_text(fields, 3)
+        except (ValueError, TypeError):
+            text = None
+    if text:
+        return text
+    return {7: 'failed', 8: 'aborted'}.get(status)
+
+def read_session_steps(db_path, strict=False):
+    """Read normalized Antigravity step/model rows from the native DB, read-only."""
+    if not db_path:
+        return []
+    if not os.path.isfile(db_path):
+        if strict:
+            raise OSError('Antigravity conversation database disappeared during read.')
+        return []
+    db_uri = Path(db_path).resolve().as_uri() + '?mode=ro'
+    conn = sqlite3.connect(db_uri, uri=True, timeout=2)
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'steps' not in tables:
+            return []
+        step_columns = {row[1] for row in conn.execute('PRAGMA table_info(steps)')}
+        required = {'idx', 'step_type', 'status', 'metadata', 'error_details', 'step_payload'}
+        if not required.issubset(step_columns):
+            # History recovery can leave a two-column index stub; it is not a
+            # source of conversation content and must not block transcript use.
+            return []
+        model_info_by_idx = {}
+        if 'gen_metadata' in tables:
+            gen_columns = {row[1] for row in conn.execute('PRAGMA table_info(gen_metadata)')}
+            if {'idx', 'data'}.issubset(gen_columns):
+                for idx, data in conn.execute('SELECT idx,data FROM gen_metadata ORDER BY idx'):
+                    model_info_by_idx[idx] = _step_model(data)
+        enum_models = {}
+        for base_model, enum_value, full_model in model_info_by_idx.values():
+            if enum_value and full_model:
+                enum_models.setdefault(enum_value, set()).add(full_model)
+        enum_to_model = {key: next(iter(values)) for key, values in enum_models.items() if len(values) == 1}
+        result = []
+        for idx, step_type, status, metadata, error_details, payload in conn.execute(
+            'SELECT idx,step_type,status,metadata,error_details,step_payload FROM steps ORDER BY idx'
+        ):
+            event = {'step_index': idx, 'created_at': _step_time(metadata), 'status_code': status}
+            base_model, model_enum, full_model = model_info_by_idx.get(idx, (None, None, None))
+            model = full_model or enum_to_model.get(model_enum) or base_model
+            if model:
+                event['model'] = model
+            if model_enum is not None:
+                event['model_enum'] = model_enum
+            try:
+                outer = parse_protobuf(payload or b'')
+            except (ValueError, TypeError):
+                outer = []
+            if step_type == 14:
+                event['type'] = 'USER_INPUT'
+                event['content'] = _proto_text(_nested(outer, 19), 2) or ''
+            elif step_type == 15:
+                event['type'] = 'PLANNER_RESPONSE'
+                response = _nested(outer, 20)
+                event['content'] = _proto_text(response, 1) or _proto_text(response, 8) or ''
+            elif step_type == 132:
+                event['type'] = 'GENERIC'
+                generic = _nested(outer, 140)
+                tool = _nested(generic, 1)
+                output = _nested(generic, 2)
+                tool_call = {'name': _proto_text(tool, 1), 'args': _proto_text(tool, 2),
+                             'output': _proto_text(output, 1), 'auxiliary_output': _proto_text(output, 7),
+                             'step_index': idx}
+                event['tool_calls'] = [tool_call] if tool_call['name'] or tool_call['args'] else []
+            else:
+                event['type'] = 'STEP_' + str(step_type)
+            error = _step_error(error_details, status)
+            if error:
+                event['error'] = error
+            result.append(event)
+        return result
+    finally:
+        conn.close()
+
+def read_transcript_events(transcript_path, strict=False):
+    """Yield parsed JSONL events shared by the history UI and passive monitor."""
+    try:
+        with open(transcript_path, 'r', encoding='utf-8', errors='ignore') as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except (ValueError, TypeError):
+                    if strict and not line.endswith(('\n', '\r')):
+                        raise ValueError('Transcript ended with an incomplete JSONL row.')
+                    continue
+                if isinstance(event, dict):
+                    yield event
+    except OSError:
+        if strict:
+            raise
+        return
+
 def extract_session_info(cascade_id, db_path=None, target_ws=DEFAULT_TARGET_WORKSPACE):
     info = {
         'cascade_id': cascade_id,
@@ -159,34 +378,12 @@ def extract_session_info(cascade_id, db_path=None, target_ws=DEFAULT_TARGET_WORK
         try:
             info['mtime'] = int(os.path.getmtime(db_path))
             info['ctime'] = int(os.path.getctime(db_path))
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            
-            c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='trajectory_meta'")
-            if c.fetchone():
-                c.execute('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
-                row = c.fetchone()
-                if row and row[0]:
-                    info['trajectory_id'] = str(row[0])
-
-            c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='steps'")
-            if c.fetchone():
-                c.execute('SELECT count(*) FROM steps')
-                info['step_count'] = c.fetchone()[0]
-
-            c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'")
-            if c.fetchone():
-                c.execute('SELECT data FROM trajectory_metadata_blob WHERE id="main"')
-                row = c.fetchone()
-                if row and row[0]:
-                    blob = row[0]
-                    uris = re.findall(rb'file:///[^\x00-\x1f\x22\x27\x3c\x3e\x7f-\xff]+', blob)
-                    if uris:
-                        extracted = uris[0].decode('latin1', errors='ignore')
-                        while extracted.startswith('file:///file:///'):
-                            extracted = extracted[8:]
-                        info['workspace_uri'] = extracted
-            conn.close()
+            stored = read_session_metadata(db_path)
+            if stored.get('trajectory_id'):
+                info['trajectory_id'] = str(stored['trajectory_id'])
+            info['step_count'] = stored.get('step_count', 0)
+            if stored.get('workspace_uri'):
+                info['workspace_uri'] = stored['workspace_uri']
         except Exception:
             pass
 
@@ -204,26 +401,20 @@ def extract_session_info(cascade_id, db_path=None, target_ws=DEFAULT_TARGET_WORK
             user_step_count = 0
             found_title = None
 
-            with open(transcript_path, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    if '"type":"USER_INPUT"' in line:
-                        user_step_count += 1
-                        if not found_title:
-                            try:
-                                d = json.loads(line)
-                                raw_c = d.get('content', '')
-                                c_clean = raw_c.split('<ADDITIONAL_METADATA>')[0].strip()
-                                c_clean = c_clean.replace('\n', ' ').strip()
-                                if c_clean.startswith('<USER_REQUEST>'):
-                                    c_clean = c_clean[len('<USER_REQUEST>'):].strip()
-                                if c_clean.endswith('</USER_REQUEST>'):
-                                    c_clean = c_clean[:-len('</USER_REQUEST>')].strip()
-                                # Remove markdown tags / leading symbols
-                                c_clean = re.sub(r'^[#*\-`\s]+', '', c_clean).strip()
-                                if c_clean and len(c_clean) > 1:
-                                    found_title = c_clean[:60]
-                            except Exception:
-                                pass
+            for event in read_transcript_events(transcript_path):
+                if event.get('type') == 'USER_INPUT':
+                    user_step_count += 1
+                    if not found_title:
+                        raw_c = event.get('content', '')
+                        c_clean = raw_c.split('<ADDITIONAL_METADATA>')[0].strip()
+                        c_clean = c_clean.replace('\n', ' ').replace('\\n', ' ').strip()
+                        if c_clean.startswith('<USER_REQUEST>'):
+                            c_clean = c_clean[len('<USER_REQUEST>'):].strip()
+                        if c_clean.endswith('</USER_REQUEST>'):
+                            c_clean = c_clean[:-len('</USER_REQUEST>')].strip()
+                        c_clean = re.sub(r'^[#*`\s-]+', '', c_clean).strip()
+                        if c_clean and len(c_clean) > 1:
+                            found_title = c_clean[:60]
             if found_title:
                 info['title'] = found_title
             if info['step_count'] == 0 and user_step_count > 0:

@@ -183,6 +183,61 @@ test("formatRefreshCountdown stages", () => {
   assert.strictEqual(shared.formatRefreshCountdown(undefined), undefined);
 });
 
+test("isResetCountdownActive & formatQuotaPercentage active countdown capping", () => {
+  const now = Date.now();
+  const active5h = new Date(now + 2.5 * 3600 * 1000).toISOString();
+  const dormant5h = new Date(now + 5 * 3600 * 1000).toISOString();
+  const activeWeekly = new Date(now + 165 * 3600 * 1000).toISOString();
+  const dormantWeekly = new Date(now + 168 * 3600 * 1000).toISOString();
+
+  assert.strictEqual(shared.isResetCountdownActive("5Hours", active5h, now), true);
+  assert.strictEqual(shared.isResetCountdownActive("5Hours", dormant5h, now), false);
+  assert.strictEqual(shared.isResetCountdownActive("Weekly", activeWeekly, now), true);
+  assert.strictEqual(shared.isResetCountdownActive("Weekly", dormantWeekly, now), false);
+  assert.strictEqual(shared.isResetCountdownActive("5Hours", undefined, now), false);
+  assert.strictEqual(shared.isResetCountdownActive("Weekly", "bad-date", now), false);
+
+  assert.strictEqual(shared.formatQuotaPercentage(100, 2, true), "99.99");
+  assert.strictEqual(shared.formatQuotaPercentage(100, 1, true), "99.9");
+  assert.strictEqual(shared.formatQuotaPercentage(100, 0, true), "99");
+  assert.strictEqual(shared.formatQuotaPercentage(100, 2, false), "100.00");
+
+  const activeMetric = shared.buildTokenMetric("5Hours", {
+    antigravityPercentage: 100,
+    antigravityResetTime: active5h,
+    antigravityWeeklyPercentage: 100,
+    antigravityWeeklyResetTime: activeWeekly,
+  }, "antigravity", "Gemini 5Hours", "antigravityWeekly");
+  assert.strictEqual(activeMetric.isActiveCountdown, true);
+  assert.strictEqual(activeMetric.canPrewarm, false);
+  assert.strictEqual(activeMetric.percentage, 100);
+  assert.strictEqual(activeMetric.displayPercentage, 99.99);
+  assert.strictEqual(activeMetric.mainText, "99.99%");
+  assert.strictEqual(activeMetric.subtextFull, "99.99% remaining");
+
+  const activeWeeklyMetric = shared.buildTokenMetric("Weekly", {
+    antigravityWeeklyPercentage: 100,
+    antigravityWeeklyResetTime: activeWeekly,
+  }, "antigravityWeekly", "Gemini Weekly");
+  assert.strictEqual(activeWeeklyMetric.isActiveCountdown, true);
+  assert.strictEqual(activeWeeklyMetric.canPrewarm, false);
+  assert.strictEqual(activeWeeklyMetric.percentage, 100);
+  assert.strictEqual(activeWeeklyMetric.displayPercentage, 99.99);
+  assert.strictEqual(activeWeeklyMetric.mainText, "99.99%");
+  assert.strictEqual(activeWeeklyMetric.subtextFull, "99.99% remaining");
+
+  const dormantMetric = shared.buildTokenMetric("5Hours", {
+    antigravityPercentage: 100,
+    antigravityResetTime: dormant5h,
+    antigravityWeeklyPercentage: 100,
+    antigravityWeeklyResetTime: dormantWeekly,
+  }, "antigravity", "Gemini 5Hours", "antigravityWeekly");
+  assert.strictEqual(dormantMetric.isActiveCountdown, false);
+  assert.strictEqual(dormantMetric.canPrewarm, true);
+  assert.strictEqual(dormantMetric.mainText, "100.00%");
+  assert.strictEqual(dormantMetric.subtextFull, "100.00% remaining");
+});
+
 test("settings merge + coercion", () => {
   assert.strictEqual(shared.mergeQuotaSettings({}).pollIntervalMs, 5000);
   assert.strictEqual(shared.mergeQuotaSettings({ pollIntervalMs: 50 }).pollIntervalMs, 1000);

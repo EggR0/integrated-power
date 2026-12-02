@@ -73,7 +73,22 @@ export interface ClarificationQuestion {
   answeredAt?: string;
 }
 
+export interface HubTodoAnswer {
+  id: string;
+  question: string;
+  answer: string;
+  answeredAt: string;
+}
+
+export interface HubTodoJudgment {
+  status: "ready" | "needs_clarification";
+  category: string;
+  domain: LifeDomain;
+  questions: Array<{ question: string }>;
+}
+
 export type HubTodoStatus =
+  | "analysis_pending"
   | "needs_clarification"
   | "ready"
   | "in_progress"
@@ -97,8 +112,12 @@ export interface HubTodoItem {
   privacyTier: PrivacyTier;
   category: string;
   urgencyScore: number;
-  ambiguityScore: number;
+  ambiguityScore?: number;
   clarificationQuestions: ClarificationQuestion[];
+  clarificationAnswers?: HubTodoAnswer[];
+  analysisAttempts?: number;
+  analysisNextAttemptAt?: string;
+  analysisCategoryOverride?: string;
   contextNotes: string[];
   allowManualCredit: boolean;
   linkedBrokerTaskId?: string;

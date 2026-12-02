@@ -12,6 +12,139 @@ export interface RouteDecision {
   reason: string[];
 }
 
+export interface LocalModelCandidateEvidence {
+  Model: string;
+  Installed?: boolean;
+  VramFit?: boolean | null;
+  ContextHintTokens?: number | null;
+  Score?: number;
+  TaskScore?: number;
+  HistoricalSamples?: number;
+  HistoricalSuccessRate?: number | null;
+  AverageElapsedSeconds?: number | null;
+  AverageTokensPerSecond?: number | null;
+  PrimaryUse?: string;
+}
+
+export interface LocalModelRequirement {
+  estimatedInputTokens: number;
+  tokenEstimateMethod?: string;
+  reservedOutputTokens?: number;
+  taskType: string;
+  preferredModel?: string;
+}
+
+export interface LocalModelDecision {
+  model: string;
+  score: number;
+  evidence: string[];
+  contextHintTokens: number;
+  estimatedInputTokens: number;
+  taskType: string;
+}
+
+export interface CodexCatalogModel {
+  slug: string;
+  context_window?: number;
+  supported_reasoning_levels?: Array<{ effort?: string }>;
+}
+
+export interface CodexQuotaEvidence {
+  measuredAt: string;
+  remainingPercentage: number;
+  source: string;
+  confidence: string;
+}
+
+/** Codex is a cloud provider even though its bridge is a local app-server process. */
+export function rankCodexCatalogCandidates(
+  models: CodexCatalogModel[],
+  requirement: { estimatedInputTokens: number; now: number; authorized: boolean; allowApiSpend: boolean; quota?: CodexQuotaEvidence },
+): Array<{ model: string; contextHintTokens: number; remainingPercentage: number; score: number; evidence: string[] }> {
+  const quota = requirement.quota;
+  if (!requirement.authorized || !requirement.allowApiSpend || !quota) return [];
+  const measuredAt = Date.parse(quota.measuredAt);
+  const age = requirement.now - measuredAt;
+  if (!Number.isFinite(measuredAt) || age < 0 || age > 5 * 60_000 ||
+      !quota.source || !["exact", "reported-quota"].includes(quota.confidence) ||
+      !Number.isFinite(quota.remainingPercentage) || quota.remainingPercentage <= 0 ||
+      !Number.isFinite(requirement.estimatedInputTokens) || requirement.estimatedInputTokens < 0) return [];
+  const reserve = 4096;
+  return models.flatMap((entry) => {
+    const model = typeof entry.slug === "string" ? entry.slug.trim() : "";
+    const context = entry.context_window;
+    if (!model || !Number.isSafeInteger(context) || Number(context) <= 0 ||
+        requirement.estimatedInputTokens + reserve > Number(context)) return [];
+    const effort = entry.supported_reasoning_levels?.some((item) => item.effort === "low") ? "low" : undefined;
+    const headroom = (Number(context) - requirement.estimatedInputTokens - reserve) / Number(context);
+    const score = Math.max(0, Math.min(1, quota.remainingPercentage / 100)) * 0.5 + Math.max(0, Math.min(1, headroom)) * 0.5;
+    return [{
+      model,
+      contextHintTokens: Number(context),
+      remainingPercentage: quota.remainingPercentage,
+      score,
+      evidence: [
+        "provider:openai.codex.app",
+        `catalog-model:${model}`,
+        `context-window:${context}`,
+        `prompt-context-estimate:${requirement.estimatedInputTokens}`,
+        `codex-quota-remaining:${quota.remainingPercentage}`,
+        `quota-age-ms:${age}`,
+        `quota-source:${quota.source}`,
+        `quota-confidence:${quota.confidence}`,
+        effort ? `reasoning-effort:${effort}` : "reasoning-effort:unknown",
+        "historical-performance:unknown",
+        "external-send-authorized:true",
+        "api-budget-authorized:true",
+      ],
+    }];
+  }).sort((left, right) => right.score - left.score || left.model.localeCompare(right.model));
+}
+
+/** Rank only selector-verified installed candidates with positive hardware and context evidence. */
+export function rankLocalModelCandidates(
+  candidates: LocalModelCandidateEvidence[],
+  requirement: LocalModelRequirement,
+): LocalModelDecision | undefined {
+  return listLocalModelCandidates(candidates, requirement)[0];
+}
+
+export function listLocalModelCandidates(
+  candidates: LocalModelCandidateEvidence[],
+  requirement: LocalModelRequirement,
+): LocalModelDecision[] {
+  if (!Number.isFinite(requirement.estimatedInputTokens) || requirement.estimatedInputTokens < 0) return [];
+  const reserve = Math.max(0, requirement.reservedOutputTokens ?? 4096);
+  const eligible = candidates.flatMap((candidate) => {
+    const model = typeof candidate.Model === "string" ? candidate.Model.trim() : "";
+    const context = candidate.ContextHintTokens;
+    const score = candidate.Score;
+    if (!model || candidate.Installed !== true || candidate.VramFit !== true ||
+        typeof context !== "number" || !Number.isFinite(context) ||
+        typeof score !== "number" || !Number.isFinite(score) ||
+        requirement.estimatedInputTokens + reserve > context) return [];
+    const preferred = model === requirement.preferredModel;
+    const contextHeadroom = (context - requirement.estimatedInputTokens - reserve) / context;
+    const rankedScore = score + (preferred ? 0.01 : 0) + Math.max(0, Math.min(0.02, contextHeadroom * 0.02));
+    const samples = Number.isFinite(candidate.HistoricalSamples) ? Math.max(0, Number(candidate.HistoricalSamples)) : 0;
+    const evidence = [
+      `selector-score:${score}`,
+      "installed:true",
+      "vram-fit:true",
+      `context-hint:${context}`,
+      `prompt-context-estimate:${requirement.estimatedInputTokens}:${requirement.tokenEstimateMethod || "unknown"}`,
+      `task-type:${requirement.taskType || "unknown"}`,
+      samples > 0 ? `historical-samples:${samples}` : "historical-performance:unknown",
+      candidate.PrimaryUse ? `primary-use:${candidate.PrimaryUse}` : "primary-use:unknown",
+    ];
+    if (typeof candidate.HistoricalSuccessRate === "number" && Number.isFinite(candidate.HistoricalSuccessRate)) evidence.push(`historical-success-rate:${candidate.HistoricalSuccessRate}`);
+    if (typeof candidate.AverageTokensPerSecond === "number" && Number.isFinite(candidate.AverageTokensPerSecond)) evidence.push(`historical-tokens-per-second:${candidate.AverageTokensPerSecond}`);
+    return [{ model, score: rankedScore, evidence, contextHintTokens: context, estimatedInputTokens: requirement.estimatedInputTokens, taskType: requirement.taskType }];
+  });
+  eligible.sort((left, right) => right.score - left.score || left.model.localeCompare(right.model));
+  return eligible;
+}
+
 const defaultBudget: BudgetPolicy = {
   maxParticipants: 4,
   allowApiSpend: false,
