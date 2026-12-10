@@ -66,7 +66,7 @@ jobs:
         if: steps.check-asset.outputs.asset_found != 'true'
         working-directory: packages/vscode-extension
         run: |
-          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm install --frozen-lockfile
           node ./scripts/build-extension.js
           pnpm run compile
           npx @vscode/vsce package --no-dependencies
