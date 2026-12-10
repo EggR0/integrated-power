@@ -20,31 +20,28 @@
 
 ### 2.1 빌드 및 컴파일 검증
 ```powershell
-# 1. 확장 런타임 번들 빌드
-node ./vscode-extension/scripts/build-extension.js
-
-# 2. TypeScript 컴파일 무결성 검사
-npx tsc -p ./vscode-extension
+# 확장 TypeScript 검사, 브로커 컴파일 및 런타임 번들 빌드
+npm --prefix packages/vscode-extension run vscode:prepublish
 ```
 
 ### 2.2 테스트 스위트 실행
 ```powershell
 # 코어 계산, 프리웜, 컴팩트 UI, 재사용 게이트 검증
-node ./vscode-extension/scripts/test-quota-core.js
-node ./vscode-extension/scripts/test-prewarm.js
-node ./vscode-extension/scripts/test-compact-ui.js
-node ./vscode-extension/scripts/run-reuse-gate.js
+node ./packages/vscode-extension/scripts/test-quota-core.js
+node ./packages/vscode-extension/scripts/test-prewarm.js
+node ./packages/vscode-extension/scripts/test-compact-ui.js
+node ./packages/vscode-extension/scripts/run-reuse-gate.js
 
 # 런타임 토큰, 안전 가드, 헤드리스 및 브로커 회귀 테스트
-node ./vscode-extension/scripts/test-runtime-background-token.js
-node ./vscode-extension/scripts/test-visual-graph-safety-guard.js
-node ./vscode-extension/scripts/run-headless-tests.js
-node ./vscode-extension/scripts/run-broker-tests.js
+node ./packages/vscode-extension/scripts/test-runtime-background-token.js
+node ./packages/vscode-extension/scripts/test-visual-graph-safety-guard.js
+node ./packages/vscode-extension/scripts/run-headless-tests.js
+node ./packages/vscode-extension/scripts/run-broker-tests.js
 ```
 
 > ⚠️ **규칙**: 단 하나의 테스트라도 실패하거나 에러가 발생할 경우 릴리스를 중단하고 원인을 수정해야 합니다.
 
-### 2.3 Windows Control Center 빌드 및 설치 요구 사항 (v0.9.22)
+### 2.3 Windows Control Center 빌드 및 설치 요구 사항
 
 **빌드 머신**에는 Tauri v2의 Windows 요구 사항이 필요합니다. Rust stable의
 `x86_64-pc-windows-msvc` toolchain, Visual Studio C++ Build Tools의
@@ -54,10 +51,12 @@ node ./vscode-extension/scripts/run-broker-tests.js
 의존성을 준비한 뒤 다음 명령으로 NSIS 설치 파일을 빌드합니다:
 
 ```powershell
-cd "d:\Workspace\Integrated POWER\control-center"
+cd "d:\Workspace\Integrated POWER\packages\control-center"
 npm ci
 .\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
+
+독립 저장소의 Windows 릴리스는 그 저장소에서 빌드합니다. IP와 같은 버전으로 컴파일한 `packages/vscode-extension/out/broker`의 절대 경로를 `INTEGRATED_POWER_BROKER_PACKAGE`에 지정하고 같은 NSIS 빌드 명령을 실행합니다. 각 빌드 후 `node scripts/smoke-broker.js`와 `npm run verify:package`를 실행합니다.
 
 이 릴리스는 MSI가 아닌 NSIS(`*-setup.exe`)를 검증 대상으로 사용합니다. MSI를
 추가로 빌드할 때만 Windows `VBSCRIPT` optional feature가 필요할 수 있습니다.
@@ -74,7 +73,7 @@ Windows 11에는 WebView2 Runtime이 포함되어 있습니다. 오프라인 배
 
 기능별 외부 의존성은 앱 실행 조건과 구분합니다. Codex/Agy 기능에는 해당 CLI와
 로그인, 로컬 모델 실행에는 Ollama/vLLM, NVIDIA 측정에는 드라이버와 `nvidia-smi`가
-필요합니다. 0.9.22 IDE 확장의 대화 기록 동기화는 별도 Python 3 실행 환경을 사용하며
+필요합니다. IDE 확장의 대화 기록 동기화는 별도 Python 3 실행 환경을 사용하며
 현재 스크립트는 Python 표준 라이브러리만 import합니다. Python은 Windows 관제 센터의
 기본 GUI 실행 조건이 아니고 설치 파일에 내장되지 않습니다. 이 외부 도구, 모델과
 GPU 드라이버를 묵시적으로 설치하지 않습니다.
@@ -83,24 +82,22 @@ GPU 드라이버를 묵시적으로 설치하지 않습니다.
 
 ## 3. 버전 동기화 프로토콜 (Version Alignment Protocol)
 
-새 버전(`0.9.22` 등)으로 업데이트 시, 프로젝트 전반의 버전 표기를 누락 없이 동기화해야 합니다.
+새 버전으로 업데이트할 때는 루트와 두 패키지의 버전을 맞춥니다.
 
 ### 동기화 대상 6대 핵심 영역
 1. **확장 프로그램 매니페스트**:
-   - `vscode-extension/package.json` → `"version": "0.9.22"`
+   - 루트 `package.json`과 `packages/vscode-extension/package.json`
 2. **변경 이력 (CHANGELOG)**:
-   - `vscode-extension/CHANGELOG.md` 및 `CHANGELOG.md` 상단에 새 버전 릴리스 노트를 동일하게 기재
+   - `packages/vscode-extension/CHANGELOG.md` 및 `CHANGELOG.md` 상단에 새 버전 릴리스 노트를 동일하게 기재
 3. **사용자 설명서 (README)**:
-   - `README.md` 및 `vscode-extension/README.md`
+   - `README.md` 및 `packages/vscode-extension/README.md`
      - 상단 GitHub Release 배지 URL
      - 빠른 시작의 VSIX 다운로드 링크 및 CLI 설치 명령어
      - 하단 메타데이터 사양표의 `현재 버전` 및 공개 마켓 링크
-4. **Control Center (관제 센터)**:
-   - `control-center/package.json` 및 `package-lock.json` → `"version": "0.9.22"`
-   - `control-center/src-tauri/tauri.conf.json` → `"version": "0.9.22"`
-   - `control-center/src-tauri/Cargo.toml` 및 `Cargo.lock`의 앱 패키지 버전 → `0.9.22`
-   - `control-center/index.html` → 사이드바 푸터(`broker-footer`) 및 하단 상태바(`statusbar`)의 버전 표기
-   - `control-center/src/main.js` → 동적 푸터 렌더링 버전 문자열
+4. **Control Center (`packages/control-center`)**:
+   - `package.json` 및 `package-lock.json`
+   - `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` 및 `src-tauri/Cargo.lock`의 앱 패키지 버전
+   - `index.html`의 `broker-footer`와 상태바 버전 표기, `src/main.js`의 동적 푸터 버전
 5. **독립 관제 센터 저장소 동기화**:
    - desktop 구현 파일은 독립 저장소 `d:\Workspace\integrated-power-control-center`와 동기화합니다. 이 저장소의 고유 SDK 의존성은 보존하고, `package.json`, `package-lock.json`, Tauri 설정 및 Cargo 앱 패키지 버전만 같은 릴리스 버전으로 맞춥니다.
 6. **지원 문서 메타데이터**:
@@ -111,15 +108,15 @@ GPU 드라이버를 묵시적으로 설치하지 않습니다.
 
 ## 4. VSIX 패키징 절차 (VSIX Packaging)
 
-패키징 시 가벼운 배포 크기(1MB 미만)를 유지하기 위해 `--no-dependencies` 플래그를 사용합니다:
+번들된 런타임만 포함하도록 `npm run package`가 `vsce package --no-dependencies`를 실행합니다.
 
 ```powershell
-# vscode-extension 디렉터리로 이동하여 패키징
-cd "d:\Workspace\Integrated POWER\vscode-extension"
-npx @vscode/vsce package --no-dependencies
+# packages/vscode-extension 디렉터리로 이동하여 패키징
+cd "d:\Workspace\Integrated POWER\packages\vscode-extension"
+npm run package
 
 # 생성된 패키지를 루트 디렉터리로 복사 (설치 편의용)
-Copy-Item ".\integrated-power-0.9.22.vsix" -Destination "..\integrated-power-0.9.22.vsix" -Force
+Copy-Item ".\integrated-power-0.16.0.vsix" -Destination "..\..\integrated-power-0.16.0.vsix"
 ```
 
 ---
@@ -127,10 +124,11 @@ Copy-Item ".\integrated-power-0.9.22.vsix" -Destination "..\integrated-power-0.9
 ## 5. Git 커밋 및 GitHub Release 배포
 
 ### 5.1 Git 커밋 및 원격 푸시
+변경 내용을 검토하고 릴리스에 포함할 파일을 명시적으로 스테이징한 뒤 실행합니다.
+
 ```powershell
 cd "d:\Workspace\Integrated POWER"
-git add .
-git commit -m "feat: release v0.9.5 with 3-mode pre-warm, ui controls, and auth-guarded lowest capacity"
+git commit -m "feat: release v0.16.0"
 git push origin main
 ```
 
@@ -138,12 +136,13 @@ git push origin main
 GitHub CLI(`gh`)를 사용하여 릴리스 노트와 VSIX 파일을 첨부한 Release를 발행합니다:
 
 ```powershell
-gh release create v0.11.6 .\vscode-extension\integrated-power-0.11.6.vsix `
-  --title "v0.11.6 - 3-Group Quota Separation, Argon 4 Support & History Recovery" `
-  --notes "### Changes in v0.11.6`n- 3-Group Cloud Code Quota Separation`n- Gemini 4 Argon Integration`n- Antigravity History Recovery"
+gh release create v0.16.0 .\integrated-power-0.16.0.vsix `
+  --verify-tag --title "v0.16.0" --notes-file .\scratch\ip-v0.16.0-notes.md
 ```
 
 > 💡 **중요**: `git push origin main`만으로는 GitHub Releases 및 Open VSX 배포가 트리거되지 않습니다. `.github/workflows/publish-openvsx.yml`은 `on: release: types: [published]` 또는 `on: push: tags: ['v*']` 이벤트로만 실행되므로, 반드시 **버전 태그 생성(`git tag vX.Y.Z`) 및 푸시(`git push origin vX.Y.Z`)**와 **GitHub Release 생성(`gh release create`)** 단계를 수행해야 공식 릴리스 등록과 Open VSX 마켓플레이스 배포가 완료됩니다.
+
+IP 태그를 먼저 푸시한 뒤 독립 IPCC 저장소의 `main`과 같은 버전 태그를 푸시합니다. IPCC는 해당 버전 태그의 NSIS `-setup.exe`를 독립 저장소의 GitHub Release에 첨부하고 파일 이름과 SHA-256을 확인합니다.
 
 ---
 
@@ -204,6 +203,6 @@ npx ovsx show EggR0.integrated-power
 4. **이미 배포된 확장에 대한 ovsx CLI Exit Code 1 및 CI 실패 메일 방지**:
    - 로컬에서 수동 배포 후 GitHub Release를 만들면, Open VSX 서버가 `Extension ... is already published, but currently isn't active`를 반환하며 `ovsx`가 비정상 종료(Exit Code 1)를 반환할 수 있습니다.
    - 워크플로우 내 `publish_target` 래퍼가 이 상태를 정상적인 중복 회피로 감지하여 Exit Code 0으로 처리하므로, 배포가 잘 되었음에도 불필요한 'Run failed' 실패 알림 이메일이 발송되지 않습니다.
-5. **GitHub Release 생성 시 VSIX 애셋 첨부 권장**:
-   - `gh release create <tag> .\vscode-extension\integrated-power-<version>.vsix` 명령을 통해 VSIX 바이너리를 Release 애셋으로 첨부하십시오.
+5. **GitHub Release 생성 시 VSIX 첨부**:
+   - `gh release create <tag> .\packages\vscode-extension\integrated-power-<version>.vsix` 명령을 통해 VSIX 바이너리를 Release에 첨부하십시오.
    - 애셋이 첨부되어 있으면 CI가 pnpm 의존성 다운로드와 TypeScript 컴파일 과정을 거치지 않고 검증된 VSIX를 20초 만에 바로 다운로드하여 Open VSX로 전송합니다.

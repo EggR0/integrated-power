@@ -7,6 +7,8 @@ import { randomUUID } from "crypto";
 import { DashboardOutboundMessage, DashboardState, RunSummary, WebviewToExtensionMessage, TokenStatus, LocalLlmMetric, PrewarmMode, BrokerDashboardState } from "./types";
 import { RunStore } from "./RunStore";
 import { TokenManager, getLowestCodexModel, getLowestAgyModel } from "./TokenManager";
+import { AgyQuotaClient } from "./AgyQuotaClient";
+import { shouldPassAgyEffortFlag } from "./broker/agyModelResolver";
 import { WorkspacePaths } from "./WorkspacePaths";
 import { resolveIntegratedPowerStateRoot } from "./storagePath";
 import { detectRefilledQuotaWindows } from "./quotaNotifications";
@@ -81,6 +83,7 @@ export class DashboardController implements vscode.Disposable {
   private sharedQuotaSettingsSupported = false;
   private brokerStartupFailed = false;
   private syncedQuotaSettingsFingerprint = "";
+  private lastSharedAccountPrewarmModes?: QuotaSettings["accountPrewarmModes"];
   private applyingQuotaSettings = false;
   private quotaSettingsRefresh?: Promise<void>;
   private quotaSettingsRetryAt = 0;
@@ -826,13 +829,24 @@ export class DashboardController implements vscode.Disposable {
     if (this.disposed) return;
     this.quotaSettingsRevision = revision;
     this.sharedQuotaSettingsReady = true;
-    this.syncedQuotaSettingsFingerprint = this.quotaSettingsFingerprint(settings);
-    this.currentPrewarmModes = {
-      antigravity: this.normalizeMode(settings.prewarmModes?.antigravity ?? settings.prewarmMode),
-      argon: this.normalizeMode(settings.prewarmModes?.argon ?? settings.prewarmMode),
-      opus: this.normalizeMode(settings.prewarmModes?.opus ?? settings.prewarmMode),
+    this.lastSharedAccountPrewarmModes = settings.accountPrewarmModes;
+
+    const ideEmail = (this.state.tokenStatus?.activeIdeAccountEmail || this.state.tokenStatus?.activeAccountEmail || "").trim().toLowerCase();
+    const ideOverrides = ideEmail ? settings.accountPrewarmModes?.[ideEmail] : undefined;
+    const effectiveModes = {
+      antigravity: this.normalizeMode(ideOverrides?.antigravity ?? settings.prewarmModes?.antigravity ?? settings.prewarmMode),
+      argon: this.normalizeMode(ideOverrides?.argon ?? settings.prewarmModes?.argon ?? settings.prewarmMode),
+      opus: this.normalizeMode(ideOverrides?.opus ?? settings.prewarmModes?.opus ?? settings.prewarmMode),
       codex: this.normalizeMode(settings.prewarmModes?.codex ?? settings.prewarmMode),
     };
+    const effectiveSettings: QuotaSettings = {
+      ...settings,
+      prewarmMode: effectiveModes.antigravity,
+      prewarmModes: effectiveModes,
+    };
+
+    this.syncedQuotaSettingsFingerprint = this.quotaSettingsFingerprint(effectiveSettings);
+    this.currentPrewarmModes = { ...effectiveModes };
     this.currentPrewarmMode = this.currentPrewarmModes.antigravity;
     this.state = {
       ...this.state,
@@ -848,25 +862,25 @@ export class DashboardController implements vscode.Disposable {
       if (this.disposed) return;
       const quota = vscode.workspace.getConfiguration("integratedPower.quota");
       const notifications = vscode.workspace.getConfiguration("integratedPower.notifications");
-      const pollInterval = Math.min(60, Math.max(1, Math.round(settings.pollIntervalMs / 1000)));
+      const pollInterval = Math.min(60, Math.max(1, Math.round(effectiveSettings.pollIntervalMs / 1000)));
       if (current.pollIntervalMs !== pollInterval * 1000) await quota.update("pollInterval", pollInterval, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
-      if (current.prewarmMode !== settings.prewarmMode) await quota.update("prewarmMode", settings.prewarmMode, vscode.ConfigurationTarget.Global);
+      if (current.prewarmMode !== effectiveSettings.prewarmMode) await quota.update("prewarmMode", effectiveSettings.prewarmMode, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
-      if (current.prewarmModes.antigravity !== settings.prewarmModes.antigravity) await quota.update("prewarmModeGemini", settings.prewarmModes.antigravity, vscode.ConfigurationTarget.Global);
+      if (current.prewarmModes.antigravity !== effectiveSettings.prewarmModes.antigravity) await quota.update("prewarmModeGemini", effectiveSettings.prewarmModes.antigravity, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
-      if (settings.prewarmModes.argon && current.prewarmModes.argon !== settings.prewarmModes.argon) await quota.update("prewarmModeArgon", settings.prewarmModes.argon, vscode.ConfigurationTarget.Global);
+      if (effectiveSettings.prewarmModes.argon && current.prewarmModes.argon !== effectiveSettings.prewarmModes.argon) await quota.update("prewarmModeArgon", effectiveSettings.prewarmModes.argon, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
-      if (current.prewarmModes.opus !== settings.prewarmModes.opus) await quota.update("prewarmModeClaude", settings.prewarmModes.opus, vscode.ConfigurationTarget.Global);
+      if (current.prewarmModes.opus !== effectiveSettings.prewarmModes.opus) await quota.update("prewarmModeClaude", effectiveSettings.prewarmModes.opus, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
-      if (current.prewarmModes.codex !== settings.prewarmModes.codex) await quota.update("prewarmModeChatGPT", settings.prewarmModes.codex, vscode.ConfigurationTarget.Global);
+      if (current.prewarmModes.codex !== effectiveSettings.prewarmModes.codex) await quota.update("prewarmModeChatGPT", effectiveSettings.prewarmModes.codex, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
-      if (current.notifyOnFull !== settings.notifyOnFull) await notifications.update("notifyOnFullTokens", settings.notifyOnFull, vscode.ConfigurationTarget.Global);
+      if (current.notifyOnFull !== effectiveSettings.notifyOnFull) await notifications.update("notifyOnFullTokens", effectiveSettings.notifyOnFull, vscode.ConfigurationTarget.Global);
       if (this.disposed) return;
       for (const key of QUOTA_NOTIFICATION_KEYS) {
         if (this.disposed) return;
-        if (current.notifications[key] !== settings.notifications[key]) {
-          await notifications.update(key, settings.notifications[key], vscode.ConfigurationTarget.Global);
+        if (current.notifications[key] !== effectiveSettings.notifications[key]) {
+          await notifications.update(key, effectiveSettings.notifications[key], vscode.ConfigurationTarget.Global);
         }
       }
     } finally {
@@ -1215,6 +1229,13 @@ export class DashboardController implements vscode.Disposable {
 
         const msg = item.message || `[${item.status}] ${item.target || "prewarm"}`;
         this.output.appendLine(`[prewarm] [${item.status}] ${msg}`);
+
+        const ideEmail = (this.state.tokenStatus?.activeIdeAccountEmail || this.state.tokenStatus?.activeAccountEmail || "").trim().toLowerCase();
+        const itemAccount = typeof item.account === "string" ? item.account.trim().toLowerCase() : "";
+        const isAntigravityTarget = item.target === "antigravity" || item.target === "argon" || item.target === "opus";
+        if (isAntigravityTarget && itemAccount && ideEmail && itemAccount !== ideEmail) {
+          continue;
+        }
 
         if (item.status === "verified") {
           void vscode.window.showInformationMessage(`✅ [Integrated Power] ${msg}`);
@@ -1790,6 +1811,7 @@ export class DashboardController implements vscode.Disposable {
   }
 
   private async handlePrewarm(modelKey?: string, windowType: "5h" | "weekly" = "5h", isManual = false): Promise<void> {
+    const windowLabel = windowType === "weekly" ? "Weekly (168h)" : "5-hour";
     if (isManual) {
       this.lastManualPrewarmAt = Date.now();
     }
@@ -1799,7 +1821,7 @@ export class DashboardController implements vscode.Disposable {
         const targetAccount = this.state.tokenStatus?.activeIdeAccountEmail || this.state.tokenStatus?.activeAccountEmail;
         if (!targetAccount) {
           this.output.appendLine(`[prewarm] Refusing pre-warm: active Antigravity account not detected.`);
-          void vscode.window.showWarningMessage(`[Integrated Power] Active Antigravity account not detected. Sign in and refresh before pre-warming.`);
+          void vscode.window.showWarningMessage(`[Integrated Power] Active Antigravity account not detected. Sign in and refresh before ${windowLabel} pre-warming.`);
           return;
         }
         const result = await this.brokerController.getClient().prewarm({
@@ -1815,13 +1837,13 @@ export class DashboardController implements vscode.Disposable {
         const durationStr = typeof result.durationMs === "number" ? `${result.durationMs}ms` : "0ms";
         this.output.appendLine(`[prewarm] Shared broker result: ${result.status}; window: ${windowType}; account: ${accountStr}; duration: ${durationStr}${cancelledStr}; timer confirmed: ${result.timerConfirmed}.`);
         if (result.status === "failed" || result.status === "skipped") {
-          void vscode.window.showWarningMessage(`[Integrated Power] Pre-warm ${result.status} (${accountStr}): ${result.error || "The broker did not dispatch the request."}`);
+          void vscode.window.showWarningMessage(`[Integrated Power] ${windowLabel} pre-warm ${result.status} (${accountStr}): ${result.error || "The broker did not dispatch the request."}`);
         } else if (result.status === "dispatched" && !result.timerConfirmed) {
           void vscode.window.showInformationMessage(`[Integrated Power] ${windowType === "weekly" ? "Weekly (168h)" : "5-hour"} pre-warm dispatch accepted (${accountStr}, ${durationStr}${cancelledStr}); the remote timer is not confirmed yet.`);
         }
       } catch (error) {
         this.output.appendLine(`[prewarm] Shared broker request failed: ${this.errorMessage(error)}`);
-        void vscode.window.showWarningMessage(`[Integrated Power] Pre-warm request failed: ${this.errorMessage(error)}`);
+        void vscode.window.showWarningMessage(`[Integrated Power] ${windowLabel} pre-warm request failed: ${this.errorMessage(error)}`);
       }
       return;
     }
@@ -1830,7 +1852,7 @@ export class DashboardController implements vscode.Disposable {
     if (!check.eligible) {
       this.output.appendLine(`[prewarm] Refusing pre-warm for ${check.label}: ${check.reason}`);
       if (isManual) {
-        void vscode.window.showWarningMessage(`[Integrated Power] Pre-warm skipped: ${check.reason}`);
+        void vscode.window.showWarningMessage(`[Integrated Power] ${windowLabel} pre-warm skipped: ${check.reason}`);
       }
       return;
     }
@@ -1934,7 +1956,60 @@ export class DashboardController implements vscode.Disposable {
       ].filter(Boolean) as string[];
       const agyBin = agyCandidates.find((candidate) => fs.existsSync(candidate)) || agyCandidates[0];
       if (agyBin && fs.existsSync(agyBin)) {
+        const isProject = targetAccount.includes("project-");
+        let isolatedHome: string | undefined;
         try {
+          const envVars: NodeJS.ProcessEnv = { ...process.env };
+          delete envVars.AGY_ACCOUNT;
+          if (isProject) {
+            envVars.AGY_ADC_AUTH = "true";
+            envVars.GOOGLE_GENAI_USE_VERTEXAI = "true";
+            envVars.GOOGLE_CLOUD_PROJECT = targetAccount;
+          } else {
+            const quotaClient = new AgyQuotaClient(this.context.extensionPath);
+            const allCreds = await quotaClient.readAllCredentials();
+            const matchedKey = Object.keys(allCreds.accounts || {}).find((k) => k.toLowerCase() === targetAccount.toLowerCase());
+            let credData = matchedKey ? allCreds.accounts[matchedKey] : undefined;
+            if (!credData?.token) {
+              try {
+                const defCred = await quotaClient.readCredential("gemini:antigravity");
+                if (defCred?.token && String(defCred.id_token_email || "").trim().toLowerCase() === targetAccount.toLowerCase()) {
+                  credData = defCred;
+                }
+              } catch {}
+            }
+            if (!credData?.token) {
+              this.output.appendLine(`[prewarm] Refusing local pre-warm fallback: credentials for '${targetAccount}' not found for isolated storage.`);
+              return;
+            }
+            isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "ip-prewarm-home-"));
+            const isolatedCliDir = path.join(isolatedHome, ".gemini", "antigravity-cli");
+            const isolatedRoamingDir = path.join(isolatedHome, "AppData", "Roaming");
+            fs.mkdirSync(isolatedCliDir, { recursive: true });
+            fs.mkdirSync(isolatedRoamingDir, { recursive: true });
+            const credPayload = JSON.stringify({
+              token: credData.token,
+              auth_method: credData.auth_method || "consumer",
+              id_token_email: targetAccount,
+            });
+            fs.writeFileSync(path.join(isolatedCliDir, "antigravity-oauth-token"), credPayload, { encoding: "utf8", mode: 0o600 });
+            delete envVars.GOOGLE_GENAI_USE_VERTEXAI;
+            delete envVars.GOOGLE_CLOUD_PROJECT;
+            envVars.AGY_ADC_AUTH = "0";
+            envVars.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+            envVars.USERPROFILE = isolatedHome;
+            envVars.HOME = isolatedHome;
+            envVars.APPDATA = isolatedRoamingDir;
+            envVars.XDG_CONFIG_HOME = isolatedRoamingDir;
+            if (process.platform === "win32") {
+              const parsedHome = path.parse(isolatedHome);
+              if (parsedHome.root) {
+                envVars.HOMEDRIVE = parsedHome.root.replace(/[\\\/]+$/, "");
+                envVars.HOMEPATH = isolatedHome.slice(envVars.HOMEDRIVE.length) || "\\";
+              }
+            }
+          }
+
           await new Promise<void>((resolve) => {
             let settled = false;
             let cancelled = false;
@@ -1952,23 +2027,22 @@ export class DashboardController implements vscode.Disposable {
               finish();
             }, 25000);
 
-            const envVars: NodeJS.ProcessEnv = { ...process.env, AGY_ADC_AUTH: "0" };
-            delete envVars.AGY_ACCOUNT;
+            const includeEffort = shouldPassAgyEffortFlag(check.cliModel);
+            const agyArgs = [
+              "-p",
+              PREWARM_PING_PROMPT,
+              "--model",
+              check.cliModel,
+              ...(includeEffort ? ["--effort", "low"] : []),
+              "--disable-slash-commands",
+              "--output-format",
+              "stream-json",
+              "--print-timeout",
+              "25s",
+            ];
             const proc = cp.spawn(
               agyBin,
-              [
-                "-p",
-                PREWARM_PING_PROMPT,
-                "--model",
-                check.cliModel,
-                "--effort",
-                "low",
-                "--disable-slash-commands",
-                "--output-format",
-                "stream-json",
-                "--print-timeout",
-                "25s",
-              ],
+              agyArgs,
               {
                 cwd: prewarmCwd,
                 windowsHide: true,
@@ -2020,6 +2094,10 @@ export class DashboardController implements vscode.Disposable {
           this.output.appendLine(`[prewarm] agy minimal ping dispatched successfully (target: ${check.label}, model: ${check.cliModel}, account: ${targetAccount})`);
         } catch (err) {
           this.output.appendLine(`[prewarm] agy execution error: ${this.errorMessage(err)}`);
+        } finally {
+          if (isolatedHome) {
+            try { fs.rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+          }
         }
       } else {
         this.output.appendLine(`[prewarm] agy binary not found at ${agyBin}`);
@@ -2136,6 +2214,16 @@ export class DashboardController implements vscode.Disposable {
         codex: nextModes.codex,
       };
       settings.prewarmMode = nextModes.antigravity;
+      const ideEmail = (this.state.tokenStatus?.activeIdeAccountEmail || this.state.tokenStatus?.activeAccountEmail || "").trim().toLowerCase();
+      if (ideEmail && (this.lastSharedAccountPrewarmModes?.[ideEmail] || !targetKey || !targetKey.includes("codex") && !targetKey.includes("chatgpt"))) {
+        settings.accountPrewarmModes = {
+          [ideEmail]: {
+            antigravity: nextModes.antigravity,
+            argon: nextModes.argon,
+            opus: nextModes.opus,
+          },
+        };
+      }
       await this.writeSharedQuotaSettings(settings);
       return;
     }

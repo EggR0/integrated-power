@@ -460,6 +460,13 @@ function render() {
     element.style.width = `${percentage.toFixed(1)}%`;
   });
 
+  root.querySelectorAll(".progress-ticks[data-segments]").forEach((element) => {
+    const segments = Number(element.dataset.segments);
+    if (Number.isInteger(segments) && segments >= 2 && segments <= 20) {
+      element.style.backgroundImage = IPQuota.buildGaugeTickGradient(segments);
+    }
+  });
+
   if (isRefreshing) {
     refreshRenderTimer = setTimeout(render, 1000);
   }
@@ -555,7 +562,7 @@ function renderTokenStatus(tokenStatus) {
             <span class="text-short">Multi</span>
           </span>
         </summary>
-        <div class="capacity-groups" style="display: flex; flex-direction: column; gap: 8px; padding: 8px 0;">
+        <div class="capacity-groups account-cards-list">
           ${accountEntries.map(([email, acc]) => {
             const { isIde, isAgy2 } = resolveWebviewAccountFlags(email, acc, status);
             const hasErr = Boolean(acc?.error);
@@ -569,13 +576,13 @@ function renderTokenStatus(tokenStatus) {
             if (acc?.argonWeeklyPercentage != null) summaryItems.push(`<span>Argon 주간: <strong>${fmtPct(acc.argonWeeklyPercentage, "Weekly", acc.argonWeeklyResetTime)}%</strong></span>`);
             if (acc?.opusPercentage != null) summaryItems.push(`<span>Claude: <strong>${fmtPct(acc.opusPercentage, "5Hours", acc.opusResetTime)}%</strong></span>`);
             return `
-              <div class="account-card" style="padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); font-size: 11px; min-width: 0;">
-                <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; min-width: 0;">
-                  <span style="font-weight: 600; color: var(--text-primary); min-width: 0; overflow: hidden; text-overflow: ellipsis;">${(isIde || isAgy2) ? "👤 " : ""}${escapeHtml(email)}</span>
-                  <span class="status-pill ${badge.cls}" style="font-size: 9px; padding: 2px 6px;">${badge.full}</span>
+              <div class="account-card">
+                <div class="account-card-header">
+                  <span class="account-card-email">${(isIde || isAgy2) ? "👤 " : ""}${escapeHtml(email)}</span>
+                  <span class="status-pill account-card-badge ${badge.cls}">${badge.full}</span>
                 </div>
-                ${hasErr ? `<div style="color: #f59e0b; font-size: 10px;">⚠️ ${escapeHtml(acc.error)}</div>` : `
-                  <div style="display: flex; flex-wrap: wrap; gap: 8px; color: var(--text-secondary); font-size: 10px;">
+                ${hasErr ? `<div class="account-card-error">⚠️ ${escapeHtml(acc.error)}</div>` : `
+                  <div class="account-card-summary">
                     ${summaryItems.length ? summaryItems.join("") : `<span>쿼터 대기 중</span>`}
                   </div>
                 `}
@@ -585,12 +592,12 @@ function renderTokenStatus(tokenStatus) {
           ${gcpEntries.map(([projId, proj]) => {
             const isEnabled = proj.vertexAiStatus === "enabled";
             return `
-              <div class="account-card gcp-card" style="padding: 8px 10px; border-radius: 6px; background: rgba(59,130,246,0.05); border: 1px solid rgba(59,130,246,0.2); font-size: 11px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                  <span style="font-weight: 600; color: #60a5fa;">☁️ ${escapeHtml(proj.label || projId)}</span>
-                  <span class="status-pill ${isEnabled ? "status-ok" : "status-neutral"}" style="font-size: 9px; padding: 2px 6px;">Vertex AI ${isEnabled ? "ENABLED" : "OFF"}</span>
+              <div class="account-card gcp-card">
+                <div class="account-card-header">
+                  <span class="account-card-title gcp-card-title">☁️ ${escapeHtml(proj.label || projId)}</span>
+                  <span class="status-pill account-card-badge ${isEnabled ? "status-ok" : "status-neutral"}">Vertex AI ${isEnabled ? "ENABLED" : "OFF"}</span>
                 </div>
-                <div style="display: flex; gap: 8px; flex-wrap: wrap; color: var(--text-secondary); font-size: 10px;">
+                <div class="account-card-summary">
                   <span>프로젝트: <code>${escapeHtml(projId)}</code></span>
                   <span>인증: <strong>ADC (${escapeHtml(proj.accountEmail || "gcloud")})</strong></span>
                   <span>지원: <strong>Argon High / Flash / Pro</strong></span>
@@ -1134,12 +1141,11 @@ function renderCapacityMetric(metric, groupTitle = "") {
     ? `<button type="button" class="prewarm-btn" data-prewarm="${escapeAttr(supportedTarget.model)}" data-prewarm-window="${windowType}" aria-label="${escapeAttr(`${supportedTarget.displayName} pre-warm${canPrewarm ? "" : ` disabled: ${disabledReason}`}`)}" title="${escapeAttr(prewarmTitle)}"${canPrewarm ? "" : " disabled"}><span class="text-full">⚡ Pre-warm</span><span class="text-medium">⚡ Pre-warm</span><span class="text-short">⚡ Pre</span></button>`
     : "";
   const segments = metric.label === "Weekly" ? 7 : 5;
-  const ticks = IPQuota.buildGaugeTickGradient(segments);
   const fillPercentage = typeof metric.displayPercentage === "number" ? metric.displayPercentage : metric.percentage;
   const quotaGauge = metric.isUsageOnly ? "" : `
     <div class="progress-track" aria-label="${escapeHtml(metric.ariaLabel)} quota${metric.unavailable ? " unavailable" : ""}">
-      <div class="progress-fill" data-progress="${escapeAttr(typeof fillPercentage === "number" ? fillPercentage.toFixed(1) : "")}"${typeof fillPercentage === "number" ? ` style="width:${fillPercentage}%"` : " style=\"width:0%\""}></div>
-      <div class="progress-ticks" data-segments="${segments}" aria-hidden="true" style="background-image:${escapeAttr(ticks)}"></div>
+      <div class="progress-fill" data-progress="${escapeAttr(typeof fillPercentage === "number" ? fillPercentage.toFixed(1) : "")}"></div>
+      <div class="progress-ticks" data-segments="${segments}" aria-hidden="true"></div>
     </div>`;
 
   return `

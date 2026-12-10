@@ -252,6 +252,15 @@ test("settings merge + coercion", () => {
   assert.strictEqual(expandedSettings.prewarmMode, "once", "legacy single mode remains aliased to Antigravity");
   assert.strictEqual(expandedSettings.notifications.antigravityGemini5h, false);
   assert.strictEqual(expandedSettings.notifications.chatgpt5h, true, "missing per-window flags keep current true default");
+  const accountScoped = shared.mergeQuotaSettings({
+    accountPrewarmModes: {
+      " User@Example.com ": { antigravity: "always", opus: "once", invalidTarget: "always" },
+      "empty@example.com": {},
+    },
+  });
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(accountScoped.accountPrewarmModes)), {
+    "user@example.com": { antigravity: "always", opus: "once" },
+  }, "accountPrewarmModes must normalize keys to lowercase, keep valid targets, and drop empty entries");
 });
 
 // ---------------------------------------------------------------------------

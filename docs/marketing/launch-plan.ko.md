@@ -1,6 +1,6 @@
 # Integrated Power 공급·홍보 실행안
 
-기준 소스 manifest: `vscode-extension/package.json`
+기준 소스 manifest: `packages/vscode-extension/package.json` (0.16.0)
 공개 배포 artifact: GitHub Latest Releases 및 Open VSX listing
 Open VSX listing: `EggR0.integrated-power` (정식 네임스페이스 정렬)
 주 대상: Antigravity IDE를 Windows 11에서 사용하며, AI 사용량·로컬 GPU·5시간 프리웜(Pre-warm)을 함께 관리해야 하는 개발자
@@ -28,9 +28,8 @@ Integrated Power는 단순 quota 표시기가 아니라, Antigravity·Codex·Cla
 - 30초 화면 녹화 1개: `Dashboard → quota 부족 → GPU/로컬 LLM 확인 → 실행 경로 선택`.
 - 기능을 세 장면으로 나눈 스크린샷 3개: Dashboard, Configuration Center, 실행 경로/로컬 상태.
 - README 첫 화면에 설치 명령, 개인정보 경계, “quota-only 확장과 다른 점”을 배치한다.
-- VSIX 직접 설치 경로는 확인된 GitHub `v0.7.4` artifact 기준으로 점검한다.
-- 소스 `0.9.1`을 공개 최신 릴리스라고 쓰지 않고, Open VSX publisher/ID가 정렬될
-  때까지 해당 listing을 공식 설치 링크로 사용하지 않는다.
+- VSIX 직접 설치는 GitHub Releases의 해당 버전 첨부 파일로 점검한다.
+- Open VSX의 `EggR0.integrated-power`에 같은 버전이 표시되는지 확인한 뒤 설치 링크를 안내한다.
 
 ### 2주차: 문제 중심 공개
 

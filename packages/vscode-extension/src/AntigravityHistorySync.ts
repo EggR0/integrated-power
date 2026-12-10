@@ -136,6 +136,11 @@ export class AntigravityHistorySyncManager {
    * If recovery is needed, prompt the user with a notification offering to run the repair & restart routine.
    */
   public async checkPendingRecovery(): Promise<void> {
+    const notificationsEnabled = vscode.workspace
+      .getConfiguration("integratedPower.antigravity")
+      .get<boolean>("autoRecoveryNotifications", false);
+    if (!notificationsEnabled) return;
+
     try {
       const res = await this.runDryRun();
       const missing = res.missing_count ?? 0;

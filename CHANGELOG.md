@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.16.0] - 2026-12-10
+
+### Changed
+
+- IP and IPCC identify the 5-hour or weekly quota window in prewarm status messages, including the result of checking whether that window's timer started.
+- IP disables automatic Antigravity conversation recovery notifications by default. The `integratedPower.antigravity.autoRecoveryNotifications` setting enables them. The manual recovery commands remain available.
+
+## [0.15.3] - 2026-12-05
+
+### Fixed & Changed
+
+- **IDE-Active vs Account-Centric Pre-warm Isolation (`packages/shared/quota/settings.ts`, `src/broker/quotaSettingsStore.ts`, `src/broker/server.ts`, `src/DashboardController.ts`, `packages/control-center/src/main.js`)**:
+  - Scoped Antigravity IDE (`ip`) automatic pre-warm (`prewarmModes`) and IDE popup notifications strictly to the currently active IDE logged-in account (`isIdeActive` / `activeIdeAccountEmail`), preventing unlogged/secondary accounts from firing automatically when IDE `Always` is enabled.
+  - Added additive `accountPrewarmModes` keyed by lowercase email so Control Center (`ipcc`) can configure automatic pre-warm independently per account card without affecting IDE settings or other accounts.
+
+## [0.15.2] - 2026-12-05
+
+### Fixed
+
+- **CSP-Compliant 5h / 7d Gauge Segment Ticks in IDE Webview (`webview/styles.css`, `webview/main.js`, `scripts/test-compact-ui.js`)**:
+  - Replaced CSP-blocked inline `style="background-image:..."` attributes on `.progress-ticks` (and inline `style="width:..."` on `.progress-fill`) with external stylesheet rules (`[data-segments="5"]`, `[data-segments="7"]`) and post-render CSSOM updates, and enforced strict `style-src 'self' file:;` CSP in `test-compact-ui.js`.
+
+## [0.15.1] - 2026-12-05
+
+### Fixed & Hardened
+
+- **HTTPS AGY Model Catalog Caching & Zero Unisolated CLI Spawns (`src/broker/agyModelResolver.ts`, `src/AgyQuotaClient.ts`)**:
+  - Replaced unisolated `agy.exe models` `spawnSync` calls (which booted user MCP servers and flashed Windows CMD windows) with in-memory + disk caching (`agy-models-cache.json`) populated directly from Cloud Code `v1internal:fetchAvailableModels` HTTPS responses.
+- **Gemini 4 / Claude 5.5 Prewarm Resolution & Smart `--effort` Handling (`src/broker/agyModelResolver.ts`, `src/broker/server.ts`, `src/DashboardController.ts`)**:
+  - Updated lowest-tier resolution and fallbacks to Gemini 4 (`gemini-4-carbon-low`, `hydrogen`, `neon`, `gemini-pro-orchestrator-argon`) and Claude 5.5 (`claude-sonnet-5-5-low`), omitted `--effort` for effort-suffixed/orchestrator model IDs with automatic fallback retry, and isolated `DashboardController` local prewarm fallback with temp home token storage.
+- **Quota Classification, Failure Backoff & Windows Log Trim Cleanup (`src/AgyQuotaClient.ts`, `src/TokenManager.ts`, `src/broker/server.ts`)**:
+  - Added `classifyQuotaGroup` (`bucketId` + `displayName`), `normalizeResetTime` (filtering `1970-01-01T00:00:00Z` placeholders), `fetchAvailableModels` 5h quota fallback, exponential backoff on auto-prewarm failures, and `.tmp` cleanup when `broker.log` is locked on Windows.
+
 ## [0.15.0] - 2026-12-03
 
 ### Added & Changed

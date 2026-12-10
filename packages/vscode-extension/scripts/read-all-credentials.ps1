@@ -314,7 +314,7 @@ if (Test-Path $adcPath) {
                 client_id = $adc.client_id
                 client_secret = $adc.client_secret
                 refresh_token = $adc.refresh_token
-                models = @("gemini-4-argon-high", "gemini-2.0-flash", "gemini-1.5-pro")
+                models = @("gemini-4-neon-high", "gemini-4-carbon-low", "gemini-4-hydrogen-low")
             }
         }
     } catch {}

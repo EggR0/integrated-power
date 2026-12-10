@@ -2,22 +2,18 @@
 
 ## Supported environment
 
-The first public release of Integrated Power targets Antigravity IDE on
-Windows 11. The canonical extension identity is `EggR0.integrated-power`.
-
-The repository source manifest is declared in `vscode-extension/package.json`, and the latest verified public release artifact is published via [GitHub Releases](https://github.com/EggR0/integrated-power/releases/latest) and [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power) under `EggR0.integrated-power`.
-
-Linux, macOS, Visual Studio Code, Cursor, the separate Antigravity application
-and modified third-party IDE builds are outside the initial support scope.
+Integrated Power supports Antigravity IDE and VS Code (1.80 or later). The
+extension ID is `EggR0.integrated-power`. The 0.16.0 source manifest is in
+`packages/vscode-extension/package.json`. Download the VSIX from [GitHub Releases](https://github.com/EggR0/integrated-power/releases) or install it from [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power).
 
 ## Before requesting help
 
 1. Confirm that the installed product is **Integrated Power** from Publisher
    **EggR0**, with extension ID **`EggR0.integrated-power`**.
-2. Run `Developer: Reload Window` in Antigravity IDE.
+2. Run `Developer: Reload Window` in your IDE.
 3. Open the Integrated Power Dashboard from the activity bar, then run
    `Integrated Power: Open Configuration Center` and review the three
-   independent status sections.
+   setup status for the affected feature.
 4. Verify that optional tools needed by the selected feature are installed.
 5. Reproduce the issue without modifying `GEMINI.md` or moving a Knowledge
    repository.
@@ -50,10 +46,8 @@ Git, Codex CLI, Agy, Ollama, vLLM, GPU drivers or models. Installation,
 authentication and service failures inside those products remain under their
 respective support channels.
 
-The separate `integrated-power-control-center` repository has its own package
-and support scope. No public GitHub binary release for that Control Center was
-verified on 2026-09-19, so it must not be described as part of the VSIX
-installation.
+IPCC is a separate desktop app. Its Windows x64 installer is published in the
+[Control Center releases](https://github.com/EggR0/integrated-power-control-center/releases).
 
 Agy users can inspect their own usage through the official TUI `/usage`
 command. On Windows, Integrated Power also reads the signed-in user's local Agy

@@ -1911,28 +1911,15 @@ export class TokenManager {
         for (const group of result.quota.groups) {
           const label = group.displayName || "";
           const isPrimaryGemini = label === "Gemini Models" || (label.includes("Gemini") && !label.includes("Argon"));
-          const isArgon = label.includes("Argon");
-          if (isArgon) {
-            for (const bucket of group.buckets || []) {
-              const window = bucket.window;
-              const percentage = typeof bucket.remainingFraction === "number" && bucket.remainingFraction >= 0 && bucket.remainingFraction <= 1 ? bucket.remainingFraction * 100 : undefined;
-              if (window === "5h") bucketCandidates.push({ provider: "argon", window, percentage, resetTime: bucket.resetTime, isPrimary: true });
-              else if (window === "weekly" || window === "7d") bucketCandidates.push({ provider: "argon", window: "weekly", percentage, resetTime: bucket.resetTime, isPrimary: true });
-            }
-          } else if (label.includes("Gemini")) {
-            for (const bucket of group.buckets || []) {
-              const window = bucket.window;
-              const percentage = typeof bucket.remainingFraction === "number" && bucket.remainingFraction >= 0 && bucket.remainingFraction <= 1 ? bucket.remainingFraction * 100 : undefined;
-              if (window === "5h") bucketCandidates.push({ provider: "gemini", window, percentage, resetTime: bucket.resetTime, isPrimary: isPrimaryGemini });
-              else if (window === "weekly" || window === "7d") bucketCandidates.push({ provider: "gemini", window: "weekly", percentage, resetTime: bucket.resetTime, isPrimary: isPrimaryGemini });
-            }
-          } else if (label.includes("Claude") || label.includes("Opus")) {
-            for (const bucket of group.buckets || []) {
-              const window = bucket.window;
-              const percentage = typeof bucket.remainingFraction === "number" && bucket.remainingFraction >= 0 && bucket.remainingFraction <= 1 ? bucket.remainingFraction * 100 : undefined;
-              if (window === "5h") bucketCandidates.push({ provider: "claude", window, percentage, resetTime: bucket.resetTime, isPrimary: true });
-              else if (window === "weekly" || window === "7d") bucketCandidates.push({ provider: "claude", window: "weekly", percentage, resetTime: bucket.resetTime, isPrimary: true });
-            }
+          for (const bucket of group.buckets || []) {
+            const family = AgyQuotaClient.classifyQuotaGroup(label, bucket.bucketId);
+            if (!family) continue;
+            const window = bucket.window;
+            const percentage = typeof bucket.remainingFraction === "number" && bucket.remainingFraction >= 0 && bucket.remainingFraction <= 1 ? bucket.remainingFraction * 100 : undefined;
+            const resetTime = AgyQuotaClient.normalizeResetTime(bucket.resetTime);
+            const isPrimary = family === "gemini" ? isPrimaryGemini : true;
+            if (window === "5h") bucketCandidates.push({ provider: family, window, percentage, resetTime, isPrimary });
+            else if (window === "weekly" || window === "7d") bucketCandidates.push({ provider: family, window: "weekly", percentage, resetTime, isPrimary });
           }
         }
       }

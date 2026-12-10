@@ -19,6 +19,7 @@ for (const id of ["ai-ops-manager-title", "ai-ops-endpoint", "ai-ops-manager-sta
 }
 assert(sourceMain.includes('session.audit_status === "reviewed"'), "only reviewed AI Ops sessions count as completed");
 assert(sourceMain.includes('session.audit_status !== "reviewed"'), "all not-yet-reviewed states stay in the active work list");
+assert(sourceMain.includes('item.window === "weekly" ? "주간 (168h)" : item.window === "5h" ? "5시간" : ""'), "prewarm notification headings must distinguish known windows without mislabeling legacy events");
 const chrome = [
   process.env.CHROME_BIN,
   process.env.CHROME_PATH,

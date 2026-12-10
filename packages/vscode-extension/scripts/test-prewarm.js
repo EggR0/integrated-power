@@ -239,7 +239,17 @@ async function runAsyncTests() {
   assert.match(result.message, /dispatched|accepted/i);
   assert.strictEqual(dispatchedPrompt, "say hi");
   // 7. Dynamic Model Resolution Contracts for AGY (Gemini/Claude) and Codex
-  const { getLowestAgyModel, resolveLowestModelFromList } = require("../out/broker/agyModelResolver");
+  const os = require("os");
+  const cp = require("child_process");
+  const {
+    getLowestAgyModel,
+    resolveLowestModelFromList,
+    parseAvailableModelsPayload,
+    setDiscoveredAgyModels,
+    loadDiscoveredAgyModels,
+    clearDiscoveredAgyModelsCache,
+    shouldPassAgyEffortFlag,
+  } = require("../out/broker/agyModelResolver");
   const { resolveLowestCodexModelFromList } = require("../out/broker/codexAppServer");
 
   // Contract A: Arbitrary future Gemini model list adapts without code changes and excludes Argon
@@ -258,6 +268,75 @@ async function runAsyncTests() {
   assert.strictEqual(resolvedFutureArgon.model, "gemini-4-argon-low", "Must resolve Argon family model separately");
   assert.strictEqual(resolvedFutureArgon.family, "argon");
   assert.strictEqual(resolvedFutureArgon.effort, "low");
+
+  // Contract A2: Gemini 4 catalog (neon/carbon/hydrogen/orchestrator) + Claude 5.5 via fetchAvailableModels payload
+  const liveLikePayload = {
+    models: {
+      "tab_flash_lite_preview": { quotaInfo: { remainingFraction: 1 } },
+      "gemini-4-neon-high": { displayName: "Gemini 4 Neon (High)" },
+      "gemini-4-neon-low": { displayName: "Gemini 4 Neon (Low)" },
+      "gemini-4-carbon-low": { displayName: "Gemini 4 Carbon (Low)" },
+      "gemini-4-hydrogen-low": { displayName: "Gemini 4 Hydrogen (Low)" },
+      "gemini-pro-orchestrator-neon": { displayName: "Orchestrator (Neon)" },
+      "gemini-pro-orchestrator-argon": { displayName: "Orchestrator (Argon)" },
+      "claude-opus-5-5-low": { displayName: "Claude Opus 5.5 (Low)" },
+      "claude-sonnet-5-5-low": { displayName: "Claude Sonnet 5.5 (Low)" },
+    },
+    agentModelSorts: [
+      {
+        displayName: "Recommended",
+        groups: [
+          {
+            modelIds: [
+              "gemini-4-neon-high",
+              "gemini-4-neon-low",
+              "gemini-4-carbon-low",
+              "gemini-4-hydrogen-low",
+              "claude-opus-5-5-low",
+              "claude-sonnet-5-5-low",
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const parsedLiveModels = parseAvailableModelsPayload(liveLikePayload);
+  assert.ok(!parsedLiveModels.some((m) => m.id.startsWith("tab_")), "tab_* internal models must be excluded");
+  assert.strictEqual(resolveLowestModelFromList(parsedLiveModels, "gemini").model, "gemini-4-carbon-low", "Gemini 4 must prefer carbon-low over neon/hydrogen/orchestrator");
+  assert.strictEqual(resolveLowestModelFromList(parsedLiveModels, "claude").model, "claude-sonnet-5-5-low", "Claude 5.5 must prefer sonnet-low over opus-low");
+
+  const withOrchArgon = parseAvailableModelsPayload({
+    models: {
+      ...liveLikePayload.models,
+    },
+  });
+  assert.strictEqual(resolveLowestModelFromList(withOrchArgon, "argon").model, "gemini-pro-orchestrator-argon", "Argon must resolve orchestrator-argon when present");
+
+  assert.strictEqual(shouldPassAgyEffortFlag("gemini-4-carbon-low"), false, "effort-suffixed model must not receive --effort flag");
+  assert.strictEqual(shouldPassAgyEffortFlag("claude-sonnet-5-5-low"), false, "claude effort-suffixed model must not receive --effort flag");
+  assert.strictEqual(shouldPassAgyEffortFlag("gemini-pro-orchestrator-argon"), false, "orchestrator model must not receive --effort flag");
+  assert.strictEqual(shouldPassAgyEffortFlag("gemini-experimental-base"), true, "base model without effort suffix may receive --effort flag");
+
+  // Disk cache round-trip with zero subprocess spawns
+  const origSpawnSync = cp.spawnSync;
+  let spawnSyncCalls = 0;
+  cp.spawnSync = (...args) => {
+    spawnSyncCalls++;
+    return origSpawnSync(...args);
+  };
+  const tmpStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ip-agy-cache-"));
+  try {
+    setDiscoveredAgyModels(parsedLiveModels, tmpStateRoot);
+    const loadedFromDisk = loadDiscoveredAgyModels(tmpStateRoot);
+    assert.strictEqual(loadedFromDisk.length, parsedLiveModels.length, "disk cache must persist and reload parsed models");
+    assert.strictEqual(loadedFromDisk[2].id, "gemini-4-carbon-low");
+    getLowestAgyModel("gemini");
+    assert.strictEqual(spawnSyncCalls, 0, "getLowestAgyModel must never spawn agy.exe models synchronously");
+  } finally {
+    clearDiscoveredAgyModelsCache(tmpStateRoot);
+    fs.rmSync(tmpStateRoot, { recursive: true, force: true });
+    cp.spawnSync = origSpawnSync;
+  }
 
   // Contract B: Arbitrary future Claude model list adapts without code changes
   const futureClaudeList = [

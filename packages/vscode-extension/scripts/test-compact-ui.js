@@ -48,6 +48,7 @@ try {
   assert(!/\.innerHTML\s*=/.test(brokerControls), "Broker controls must not assign dynamic innerHTML.");
   assert(dashboardProvider.includes('"broker-controls.js"'), "DashboardProvider must load the broker controls module.");
   assert(dashboardController.includes("brokerScope()") && dashboardController.includes("requireScopedTask"), "Broker mutations must use the current workspace scope and revalidate task revisions.");
+  assert(dashboardController.includes('windowType === "weekly" ? "Weekly (168h)" : "5-hour"'), "manual prewarm notifications must distinguish 5-hour and weekly windows");
   for (const action of ["createBrokerTask", "delegateBrokerTask", "cancelBrokerTask", 'action: "approve"', 'action: "reject"', 'type: "openArtifact"']) {
     assert(brokerControls.includes(action), `Broker controls are missing ${action}.`);
   }
@@ -124,8 +125,10 @@ try {
   assert(readyHtml.includes('data-prewarm="antigravity"') && /class="prewarm-btn[^\"]*"[^>]*disabled/.test(readyHtml), "each supported model must render its prewarm button disabled with an eligibility reason when the 5h window is not Ready");
   assert(!readyHtml.includes(">99.9% capacity retained") && !readyHtml.includes("starts 5h recharge timer"), "IDE prewarm tooltip must not promise quota retention or a confirmed timer");
   assert(readyHtml.includes("progress-ticks") && readyHtml.includes('data-segments="5"'), "IDE 5h gauge must render five full-track segments");
+  assert(!readyHtml.includes('style="background-image:'), "IDE gauge ticks must not rely on CSP-blocked inline style attributes");
   const weeklyHtml = webviewSandbox.renderCapacityMetric(webviewSandbox.IPQuota.buildTokenMetric("Weekly", { antigravityWeeklyPercentage: 47 }, "antigravityWeekly", "Gemini Weekly"), "Gemini");
   assert(weeklyHtml.includes('data-segments="7"'), "IDE weekly gauge must render seven full-track segments");
+  assert(!weeklyHtml.includes('style="background-image:'), "IDE weekly gauge ticks must not rely on CSP-blocked inline style attributes");
 
   // GPU compact UI regression: verify CSS containment for GPU headers and metric rows
   assert(css.includes(".capacity-group-header h3") && css.includes("text-overflow: ellipsis"), "capacity-group-header h3 must include text-overflow: ellipsis for narrow sidebars");
@@ -276,13 +279,18 @@ try {
           { id: "approval-1", taskId: "task-1", action: "external-send", description: "Confirm this long approval description without breaking the compact dashboard panel.", expectedRevision: 4 },
         ], artifacts: dashboardState.artifacts,
       };
+      const harnessCssPath = path.join(tempRoot, "harness.css");
+      fs.writeFileSync(
+        harnessCssPath,
+        ":root{--vscode-foreground:#ddd;--vscode-editor-background:#222;--vscode-descriptionForeground:#aaa;--vscode-button-foreground:#fff;--vscode-button-background:#06a;--vscode-focusBorder:#58f;--vscode-panel-border:#555;--vscode-input-background:#151515;--vscode-input-foreground:#ddd;--vscode-input-border:#555}\nhtml,body,#app{width:199px;max-width:199px;min-width:0;margin:0;box-sizing:border-box}\n",
+        "utf8"
+      );
+      const harnessStyleUrl = pathToFileURL(harnessCssPath).href;
       const fixture = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="style-src 'self' file:;"><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="${styleUrl}">
-<style>
-:root{--vscode-foreground:#ddd;--vscode-editor-background:#222;--vscode-descriptionForeground:#aaa;--vscode-button-foreground:#fff;--vscode-button-background:#06a;--vscode-focusBorder:#58f;--vscode-panel-border:#555;--vscode-input-background:#151515;--vscode-input-foreground:#ddd;--vscode-input-border:#555}
-html,body,#app{width:199px;max-width:199px;min-width:0;margin:0;box-sizing:border-box}
-</style></head><body><div id="app"></div>
+<link rel="stylesheet" href="${harnessStyleUrl}">
+</head><body><div id="app"></div>
 <script>window.__posted=[];window.acquireVsCodeApi=()=>({getState:()=>undefined,setState:()=>{},postMessage:(message)=>window.__posted.push(message)});</script>
 <script src="${coreUrl}"></script><script>window.IPQuota=window.IPQuota||IPQuota;</script>
 <script src="${controlsUrl}"></script><script src="${mainUrl}"></script>

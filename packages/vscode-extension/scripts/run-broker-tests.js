@@ -813,13 +813,21 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
       assert.deepStrictEqual(prewarmResults.map((item) => item.status).sort(), ["dispatched", "duplicate"]);
       assert.strictEqual(prewarmResults.every((item) => item.timerConfirmed === false), true);
       assert.strictEqual(dispatchCount, 1, "two clients in one quota window cause one prewarm dispatch");
+      const fiveHourEvents = await fetch(`http://127.0.0.1:${httpServer.port}/v1/notifications/prewarm?consumer=ipcc`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).then((response) => response.json());
+      assert.ok(fiveHourEvents.notifications.some((event) => event.window === "5h" && event.message.includes("[5-hour]")), "5-hour prewarm status notifications identify the 5-hour window");
+      fakeQuota.antigravityWeeklyPercentage = 100;
+      const weeklyPrewarm = await fetch(`http://127.0.0.1:${httpServer.port}/v1/tokens/prewarm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "antigravity", window: "weekly", manual: true, idempotencyKey: "manual-antigravity-weekly-window" }) }).then((response) => response.json());
+      assert.strictEqual(weeklyPrewarm.status, "dispatched");
+      const weeklyEvents = await fetch(`http://127.0.0.1:${httpServer.port}/v1/notifications/prewarm?consumer=weekly-ipcc`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).then((response) => response.json());
+      assert.ok(weeklyEvents.notifications.some((event) => event.window === "weekly" && event.message.includes("[Weekly (168h)]")), "weekly prewarm status notifications identify the weekly window");
+      fakeQuota.antigravityWeeklyPercentage = 80;
       staleQuotaPoolId = "codex.5h";
       const mixedFreshness = await fetch(`http://127.0.0.1:${httpServer.port}/v1/tokens/prewarm`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ model: "codex", manual: true, idempotencyKey: "codex-mixed-freshness" }),
       }).then((response) => response.json());
       assert.strictEqual(mixedFreshness.status, "skipped", "fresh Antigravity data cannot authorize a Codex prewarm with a stale Codex 5-hour pool");
-      assert.strictEqual(dispatchCount, 1);
+      assert.strictEqual(dispatchCount, 2, "the rejected stale Codex prewarm does not add another dispatch");
       staleQuotaPoolId = "";
       const afterOnce = await fetch(quotaSettingsUrl).then((response) => response.json());
       assert.strictEqual(afterOnce.settings.prewarmModes.antigravity, "click", "successful Once dispatch resets the shared mode");
@@ -830,6 +838,8 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
       const failedPrewarm = await fetch(`http://127.0.0.1:${httpServer.port}/v1/tokens/prewarm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "opus", manual: false, expectedSettingsRevision: 3, idempotencyKey: "opus-once-failed" }) }).then((response) => response.json());
       assert.strictEqual(failedPrewarm.status, "failed");
       assert.strictEqual((await fetch(quotaSettingsUrl).then((response) => response.json())).settings.prewarmModes.opus, "once", "failed dispatch leaves Once armed");
+      const immediateAutoRetryAfterFailure = await fetch(`http://127.0.0.1:${httpServer.port}/v1/tokens/prewarm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "opus", manual: false, expectedSettingsRevision: 3, idempotencyKey: "opus-once-failed-backoff-retry" }) }).then((response) => response.json());
+      assert.strictEqual(immediateAutoRetryAfterFailure.status, "duplicate", "immediate auto-prewarm retry after failure must be suppressed by backoff");
       const staleSettings = await fetch(quotaSettingsUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...settingsWrite, idempotencyKey: "settings-stale-1", settings: { ...seededSettings, pollIntervalMs: 9000 } }) });
       assert.strictEqual(staleSettings.status, 409);
       const staleSettingsBody = await staleSettings.json();
@@ -1035,9 +1045,10 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
       const dispatchedAccounts = [];
       const multiAccountQuota = async () => ({
         lastSync: new Date().toISOString(),
+        activeIdeAccountEmail: "user-a@example.com",
         accounts: {
-          "user-a@example.com": { antigravityPercentage: 100, antigravityResetTime: new Date(Date.now() - 1000).toISOString(), fetchedAt: new Date().toISOString() },
-          "user-b@example.com": { antigravityPercentage: 100, antigravityResetTime: new Date(Date.now() - 1000).toISOString(), fetchedAt: new Date().toISOString() },
+          "user-a@example.com": { isIdeActive: true, antigravityPercentage: 100, antigravityResetTime: new Date(Date.now() - 1000).toISOString(), fetchedAt: new Date().toISOString() },
+          "user-b@example.com": { isIdeActive: false, antigravityPercentage: 100, antigravityResetTime: new Date(Date.now() - 1000).toISOString(), fetchedAt: new Date().toISOString() },
         },
       });
       const schedulerServer = await startBrokerServer(scheduledBroker, 0, {
@@ -1056,8 +1067,24 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
           body: JSON.stringify({ expectedRevision: schedulerSettings.revision, initializeFrom: "ide", idempotencyKey: "multi-acc-sched", settings: { pollIntervalMs: 500, prewarmModes: { antigravity: "always", opus: "click", codex: "click" } } }),
         });
         const deadline = Date.now() + 3500;
-        while (dispatchedAccounts.length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
-        assert.ok(dispatchedAccounts.includes("user-a@example.com") && dispatchedAccounts.includes("user-b@example.com"), "scheduler dispatches all configured accounts under multi-account telemetry");
+        while (dispatchedAccounts.length < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 600));
+        assert.ok(dispatchedAccounts.includes("user-a@example.com"), "scheduler dispatches the IDE-active account");
+        assert.ok(!dispatchedAccounts.includes("user-b@example.com"), "IDE prewarmModes=always must NOT auto-prewarm non-IDE accounts");
+
+        // Now IPCC explicitly configures user-b@example.com as Once via accountPrewarmModes
+        const rev2 = await fetch(`${schedulerBase}/v1/settings/quota`).then((r) => r.json());
+        const setB = await fetch(`${schedulerBase}/v1/settings/quota`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ expectedRevision: rev2.revision, idempotencyKey: "multi-acc-ipcc-b", settings: { accountPrewarmModes: { "user-b@example.com": { antigravity: "once" } } } }),
+        });
+        assert.strictEqual(setB.status, 200);
+        const deadlineB = Date.now() + 3500;
+        while (!dispatchedAccounts.includes("user-b@example.com") && Date.now() < deadlineB) await new Promise((r) => setTimeout(r, 25));
+        assert.ok(dispatchedAccounts.includes("user-b@example.com"), "IPCC per-account accountPrewarmModes must dispatch user-b@example.com");
+        const afterB = await fetch(`${schedulerBase}/v1/settings/quota`).then((r) => r.json());
+        assert.strictEqual(afterB.settings.accountPrewarmModes["user-b@example.com"].antigravity, "click", "account-scoped Once must reset only that account to click");
+        assert.strictEqual(afterB.settings.prewarmModes.antigravity, "always", "account-scoped Once reset must preserve IDE prewarmModes");
       } finally {
         await schedulerServer.close();
       }
@@ -1176,10 +1203,24 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
         assert.strictEqual(unconfirmedNotifs.ok, true);
         assert.ok(unconfirmedNotifs.notifications.some((n) => n.status === "unconfirmed" && n.timerConfirmed === false && n.level === "warn" && n.account === "dormant-acct@example.com"), "verification check flags unconfirmed timer when telemetry remains dormant 100%");
 
-        // d. Per-consumer notification cursor isolation
+        // d. 5-hour usage changing after a weekly dispatch must not confirm the weekly timer.
+        currentFakeQuota.antigravityPercentage = 100;
+        currentFakeQuota.antigravityWeeklyPercentage = 100;
+        const dispatchedWeekly = await fetch(`http://127.0.0.1:${honestServer.port}/v1/tokens/prewarm`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "antigravity", window: "weekly", manual: true, idempotencyKey: "test-weekly-ignores-five-hour-change" }),
+        }).then((r) => r.json());
+        assert.strictEqual(dispatchedWeekly.status, "dispatched");
+        currentFakeQuota.antigravityPercentage = 99.4;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const weeklyIsolationNotifs = await client.claimPrewarmNotifications("test-consumer-weekly-isolation");
+        assert.ok(weeklyIsolationNotifs.notifications.some((n) => n.window === "weekly" && n.status === "unconfirmed" && n.timerConfirmed === false && n.message.includes("[Weekly (168h)]")), "5-hour usage change alone leaves the weekly timer unconfirmed and the message labels the weekly window");
+
+        // e. Per-consumer notification cursor isolation
         const ipccNotifs = await client.claimPrewarmNotifications("ipcc");
         assert.strictEqual(ipccNotifs.ok, true);
-        assert.strictEqual(ipccNotifs.notifications.length, 4, "ipcc consumer gets all 4 notifications (2 from b, 2 from c)");
+        assert.strictEqual(ipccNotifs.notifications.length, 6, "ipcc consumer gets all dispatched and verification notifications from b, c, and d");
 
         const vsixNotifs = await client.claimPrewarmNotifications("vsix");
         assert.strictEqual(vsixNotifs.ok, true);

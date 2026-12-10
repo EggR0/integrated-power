@@ -1,6 +1,8 @@
 # Integrated Power 독립 관제 센터
 
-Tauri 2 기반의 로컬 관제 화면입니다. 대화 내용을 자체 UI로 복제하지 않고, loopback 브로커의 작업·에이전트 능력·승인 상태만 표시합니다.
+IPCC는 Tauri 2 기반의 로컬 관제 앱입니다. 동일한 루프백 브로커에 연결해 제공자별 쿼터, 에이전트 작업, 실행 기록과 승인 상태를 표시합니다. [Windows x64 설치 파일](https://github.com/EggR0/integrated-power-control-center/releases/latest)
+
+쿼터 카드에서 5시간·주간 리셋 시간을 확인할 수 있습니다. prewarm 활동에는 대상 한도가 표시되며, 발송 이후 브로커가 해당 한도의 타이머 시작 여부를 확인합니다.
 
 ## 실행
 
@@ -16,7 +18,7 @@ Claude Desktop은 `integrations/claude/claude_desktop_config.example.json`의 �
 
 ## 개발 및 패키징
 
-`npm install` 후 `npm run tauri:dev` 또는 `npm run tauri:build`를 실행합니다. 크로스플랫폼 패키지는 `.github/workflows/control-center.yml`의 Windows·macOS·Linux matrix에서 생성합니다.
+이 패키지는 `packages/vscode-extension`의 브로커를 사용합니다. 이 디렉터리에서 `npm ci` 후 `npm run tauri:dev` 또는 `npm run tauri:build -- --bundles nsis`를 실행합니다. 빌드 환경은 [릴리스 가이드](../../docs/distribution/release-and-deployment-guide.ko.md)를 참고하세요.
 The broker also accepts standard A2A v1 HTTP+JSON `POST /message:send` requests. Configured remote peers are discovered through the official `@a2a-js/sdk` client; set `INTEGRATED_POWER_A2A_ENDPOINTS` to a JSON array of peer base URLs. Loopback peers are treated as local, while remote peers remain budget-gated.
 MCP agents can create, delegate, review, and request approval, but the approval action itself is intentionally exposed only through the user-facing control center HTTP/UI path. This prevents a prompt-injected model from approving its own merge or external transfer.
 

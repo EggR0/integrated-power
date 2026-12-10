@@ -383,6 +383,15 @@ async function main() {
     assert.strictEqual(sameAccountQuota.activeAgy2AccountEmail, "shared@example.com");
     assert.strictEqual(sameAccountQuota.accounts["shared@example.com"].isIdeActive, true);
     assert.strictEqual(sameAccountQuota.accounts["shared@example.com"].isAgy2Active, true);
+
+    const { AgyQuotaClient } = require(path.join(tempRoot, "AgyQuotaClient.js"));
+    assert.strictEqual(AgyQuotaClient.classifyQuotaGroup("Gemini Models", "gemini-5h"), "gemini");
+    assert.strictEqual(AgyQuotaClient.classifyQuotaGroup("Neon", ""), "gemini");
+    assert.strictEqual(AgyQuotaClient.classifyQuotaGroup("Claude and GPT models", "3p-5h"), "claude");
+    assert.strictEqual(AgyQuotaClient.classifyQuotaGroup("", "3p-weekly"), "claude");
+    assert.strictEqual(AgyQuotaClient.classifyQuotaGroup("Argon 4", "argon-5h"), "argon");
+    assert.strictEqual(AgyQuotaClient.normalizeResetTime("1970-01-01T00:00:00Z"), undefined, "epoch-0 placeholder resetTime must be dropped");
+    assert.strictEqual(AgyQuotaClient.normalizeResetTime("2026-12-05T18:09:09Z"), "2026-12-05T18:09:09Z", "real future resetTime must be preserved");
     console.log("Account extraction & dual/same-account propagation assertions passed");
   } finally {
     Module._load = originalLoad;

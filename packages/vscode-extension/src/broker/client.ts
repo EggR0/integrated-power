@@ -118,6 +118,7 @@ export interface PrewarmNotificationEvent {
   id: string;
   seqId?: number;
   timestamp: string;
+  window?: "5h" | "weekly";
   level: "info" | "warn" | "error";
   target: string;
   targetModel?: string;

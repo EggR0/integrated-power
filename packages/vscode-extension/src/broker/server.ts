@@ -15,9 +15,9 @@ import { discoverInstallations } from "./installation";
 import { chatgptLocalMcpSpec, claudeLocalMcpSpec, getMcpConfigSnippet, registerClaudeLocalMcp } from "./registration";
 import { getAutoStartStatus, setAutoStart } from "./autostart";
 import { requestForceRefresh, scanLiveTokenStatus, LiveTokenStatus } from "./tokenScanner";
-import { QuotaSettingsStore, QuotaSettingsWrite } from "./quotaSettingsStore";
+import { QuotaSettings, QuotaSettingsStore, QuotaSettingsWrite } from "./quotaSettingsStore";
 import { getLowestCodexModel, findCodexCliSync } from "./codexAppServer";
-import { getLowestAgyModel } from "./agyModelResolver";
+import { clearDiscoveredAgyModelsCache, getLowestAgyModel, shouldPassAgyEffortFlag } from "./agyModelResolver";
 import { findExecutableOnPath } from "./executable";
 import { AgyQuotaClient } from "../AgyQuotaClient";
 import { eggRWorkspaceId, resolveEggRWorkspaceDescriptor, resolveIntegratedPowerStateRoot, workspaceStoragePathForFolder } from "../storagePath";
@@ -87,7 +87,7 @@ interface PrewarmResult {
 
 interface PersistedPrewarmArbitration {
   schemaVersion: 1;
-  windows: Record<string, { windowId: string; status: "dispatching" | "dispatched" | "failed"; attemptedAt: number; claimId: string; error?: string }>;
+  windows: Record<string, { windowId: string; status: "dispatching" | "dispatched" | "failed"; attemptedAt: number; claimId: string; error?: string; consecutiveFailures?: number }>;
   idempotency: Record<string, { fingerprint: string; result: PrewarmResult }>;
 }
 
@@ -297,8 +297,10 @@ export async function startBrokerServer(
   const prewarmConsumerCursors = new Map<string, number>();
   const prewarmNotificationQueue: PrewarmNotificationEvent[] = [];
   const emitPrewarmNotification = (event: PrewarmNotificationEvent) => {
+    const windowLabel = event.window === "weekly" ? "[Weekly (168h)]" : "[5-hour]";
     const assigned: PrewarmNotificationEvent = {
       ...event,
+      message: `${windowLabel} ${event.message}`,
       seqId: event.seqId ?? nextPrewarmSeqId++,
     };
     prewarmNotificationQueue.push(assigned);
@@ -851,7 +853,11 @@ export async function startBrokerServer(
   const schedulerTimer = options.autoSchedule === false ? undefined : setInterval(() => {
     if (schedulerActive || serverClosed) return;
     const settingsSnapshot = quotaSettingsStore.get();
-    if (!settingsSnapshot.initialized || !Object.values(settingsSnapshot.settings.prewarmModes).some((mode) => mode !== "click")) return;
+    const hasArmedGlobal = Object.values(settingsSnapshot.settings.prewarmModes).some((mode) => mode !== "click");
+    const hasArmedAccount = Object.values(settingsSnapshot.settings.accountPrewarmModes || {}).some((entry) =>
+      Boolean(entry && Object.values(entry).some((mode) => mode && mode !== "click"))
+    );
+    if (!settingsSnapshot.initialized || (!hasArmedGlobal && !hasArmedAccount)) return;
     if (Date.now() - lastSchedulerPoll < settingsSnapshot.settings.pollIntervalMs) return;
     lastSchedulerPoll = Date.now();
     schedulerActive = true;
@@ -878,9 +884,27 @@ export async function startBrokerServer(
         const accountsToIterate: Array<string | undefined> = hasAccounts ? Object.keys(accountsObj) : [undefined];
 
         for (const target of ["antigravity", "argon", "opus", "codex"] as const) {
-          const mode = settingsSnapshot.settings.prewarmModes[target] ?? "click";
-          if (mode === "click") continue;
+          if (target === "codex") {
+            const mode = settingsSnapshot.settings.prewarmModes.codex ?? "click";
+            if (mode === "click") continue;
+            await executePrewarmRequest(
+              { model: target, window: "5h", manual: false, account: undefined, idempotencyKey: crypto.randomUUID(), expectedSettingsRevision: settingsSnapshot.revision },
+              quotaSettingsStore,
+              prewarmStatePath,
+              readTokenStatus,
+              dispatchPrewarm,
+              status,
+              stateRoot,
+              emitPrewarmNotification,
+              serverClosedRef,
+              options,
+            );
+            continue;
+          }
+
           for (const account of accountsToIterate) {
+            const effective = resolveEffectivePrewarmMode(settingsSnapshot.settings, target, account, status);
+            if (effective.mode === "click") continue;
             const accountData = account && hasAccounts ? accountsObj[account] : undefined;
             const argonPct = accountData ? accountData.argonPercentage : (status as any).argonPercentage;
             const argonWeeklyPct = accountData ? accountData.argonWeeklyPercentage : (status as any).argonWeeklyPercentage;
@@ -897,7 +921,7 @@ export async function startBrokerServer(
               serverClosedRef,
               options,
             );
-            if (mode === "once" && outcome.result.status === "dispatched") {
+            if (effective.mode === "once" && effective.source === "global" && outcome.result.status === "dispatched") {
               break;
             }
           }
@@ -987,6 +1011,52 @@ function extractQuotaSnapshot(
   return { pct, resetMs, resetStr: resetStr ? String(resetStr) : undefined, measuredMs };
 }
 
+function resolveEffectivePrewarmMode(
+  settings: QuotaSettings,
+  target: "antigravity" | "argon" | "opus" | "codex",
+  account: string | undefined,
+  status: LiveTokenStatus,
+): { mode: "click" | "once" | "always"; source: "global" | "account" | "inactive-account"; accountKey?: string } {
+  if (target === "codex") {
+    return { mode: settings.prewarmModes.codex ?? "click", source: "global" };
+  }
+
+  const accountLower = account?.trim().toLowerCase();
+  const explicitAccountMode = accountLower
+    ? settings.accountPrewarmModes?.[accountLower]?.[target]
+    : undefined;
+  if (explicitAccountMode !== undefined) {
+    return { mode: explicitAccountMode, source: "account", accountKey: accountLower };
+  }
+
+  if (!accountLower) {
+    return { mode: settings.prewarmModes[target] ?? "click", source: "global" };
+  }
+
+  const ideEmail = String((status as any)?.activeIdeAccountEmail || "").trim().toLowerCase();
+  const accountsMap = (status as any)?.accounts;
+  const matchedKey = accountsMap && typeof accountsMap === "object" && !Array.isArray(accountsMap)
+    ? Object.keys(accountsMap).find((k) => k.toLowerCase() === accountLower)
+    : undefined;
+  const acctObj = matchedKey ? accountsMap[matchedKey] : undefined;
+  const hasExplicitIdeInfo = Boolean(ideEmail)
+    || Boolean(accountsMap && typeof accountsMap === "object" && !Array.isArray(accountsMap) && Object.values(accountsMap).some((a: any) => a && typeof a.isIdeActive === "boolean"));
+  const isIdeActive = Boolean(acctObj?.isIdeActive) || (Boolean(ideEmail) && accountLower === ideEmail);
+
+  if (isIdeActive) {
+    return { mode: settings.prewarmModes[target] ?? "click", source: "global" };
+  }
+
+  if (!hasExplicitIdeInfo) {
+    const primaryFallback = String((status as any)?.activeAccountEmail || "").trim().toLowerCase();
+    if (primaryFallback && accountLower === primaryFallback) {
+      return { mode: settings.prewarmModes[target] ?? "click", source: "global" };
+    }
+  }
+
+  return { mode: "click", source: "inactive-account" };
+}
+
 async function executePrewarmRequest(
   input: PrewarmRequest,
   settingsStore: QuotaSettingsStore,
@@ -1000,12 +1070,14 @@ async function executePrewarmRequest(
   options?: BrokerServerOptions,
 ): Promise<{ httpStatus: number; result: PrewarmResult }> {
   const resolved = resolvePrewarmTarget(input.model);
+  let notificationWindow: "5h" | "weekly" = input.window === "weekly" || (!input.window && resolved.target === "argon") ? "weekly" : "5h";
+  const notify = (event: PrewarmNotificationEvent) => emitNotification?.({ ...event, window: notificationWindow });
   const manual = input.manual !== false;
   if (manual) appendBrokerLog(stateRoot, `[PREWARM] Request received: model=${input.model ?? "default"}, window=${input.window ?? "auto"}, manual=${manual}`);
   const idempotencyKey = input.idempotencyKey?.trim() || `legacy-${crypto.randomUUID()}`;
   if (idempotencyKey.length > 128) {
     if (manual) {
-      emitNotification?.({
+      notify({
         id: crypto.randomUUID(),
         timestamp: new Date().toISOString(),
         level: "error",
@@ -1038,7 +1110,7 @@ async function executePrewarmRequest(
   if (input.account && accountsMap && typeof accountsMap === "object" && !Array.isArray(accountsMap)) {
     if (!matchedAccountKey) {
       if (manual) {
-        emitNotification?.({
+        notify({
           id: crypto.randomUUID(),
           timestamp: new Date().toISOString(),
           level: "warn",
@@ -1076,6 +1148,7 @@ async function executePrewarmRequest(
     : (!input.window && resolved.target === "argon" && argonPct === undefined && argonWeeklyPct !== undefined)
       ? "weekly"
       : "5h";
+  notificationWindow = windowType;
 
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify({
     target: resolved.target,
@@ -1102,7 +1175,10 @@ async function executePrewarmRequest(
   const windowKey = `${accountScope}:${prefix}:${windowType}:${windowId}`;
   const previous = state.windows[windowKey];
   const duplicateCooldownMs = manual ? 5_000 : 60_000;
-  if (previous && (previous.status === "dispatching" || (previous.status === "dispatched" && Date.now() - previous.attemptedAt < duplicateCooldownMs) || Date.now() - previous.attemptedAt < (manual ? 5_000 : 30_000))) {
+  const failureBackoffMs = !manual && previous?.status === "failed"
+    ? Math.min(30 * 60_000, 60_000 * Math.pow(2, Math.max(0, (previous.consecutiveFailures ?? 1) - 1)))
+    : (manual ? 5_000 : 30_000);
+  if (previous && (previous.status === "dispatching" || (previous.status === "dispatched" && Date.now() - previous.attemptedAt < duplicateCooldownMs) || Date.now() - previous.attemptedAt < failureBackoffMs)) {
     if (manual) appendBrokerLog(stateRoot, `[PREWARM] Duplicate request for windowKey=${windowKey}; prior claimId=${previous.claimId}, status=${previous.status}`);
     return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "duplicate", timerConfirmed: false, claimId: previous.claimId, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: "This quota window already has an active or completed prewarm claim." } });
   }
@@ -1111,7 +1187,7 @@ async function executePrewarmRequest(
   if (typeof input.expectedSettingsRevision === "number" && input.expectedSettingsRevision !== settings.revision) {
     appendBrokerLog(stateRoot, `[PREWARM] Revision conflict for target=${resolved.target}; expected ${input.expectedSettingsRevision}, got ${settings.revision}`);
     if (manual) {
-      emitNotification?.({
+      notify({
         id: crypto.randomUUID(),
         timestamp: new Date().toISOString(),
         level: "warn",
@@ -1125,7 +1201,8 @@ async function executePrewarmRequest(
     return { httpStatus: 409, result: { ok: false, status: "skipped", timerConfirmed: false, model: resolved.target, targetModel: resolved.model, account: resolvedAccount, error: `Quota settings revision conflict; current revision is ${settings.revision}.` } };
   }
 
-  const mode = settings.settings.prewarmModes[resolved.target];
+  const effectiveMode = resolveEffectivePrewarmMode(settings.settings, resolved.target, resolvedAccount, liveStatus);
+  const mode = effectiveMode.mode;
   if (!manual && (!settings.initialized || mode === "click")) {
     return { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: resolved.target, targetModel: resolved.model, account: resolvedAccount, error: "Automatic prewarm is not armed for this target." } };
   }
@@ -1164,17 +1241,17 @@ async function executePrewarmRequest(
   if (windowType === "5h") {
     if (fiveHour === undefined) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} requires reported 5-hour quota data before pre-warm.`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires reported 5-hour quota data before pre-warm.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires reported 5-hour quota data before pre-warm.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} requires reported 5-hour quota data before pre-warm.` } });
     }
     if (typeof fiveMeasuredAt === "number" && Number.isFinite(fiveMeasuredAt) && (fiveMeasuredAt > Date.now() + 60_000 || Date.now() - fiveMeasuredAt > 5 * 60_000)) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} requires fresh, reported 5-hour quota data before pre-warm.`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires fresh, reported 5-hour quota data before pre-warm.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires fresh, reported 5-hour quota data before pre-warm.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} requires fresh, reported 5-hour quota data before pre-warm.` } });
     }
     if (fiveHour < 99.9999) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} quota is not 100% full (${fiveHour.toFixed(2)}%).`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} quota is not 100% full (${fiveHour.toFixed(2)}%).` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} quota is not 100% full (${fiveHour.toFixed(2)}%).` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} quota is not 100% full (${fiveHour.toFixed(2)}%).` } });
     }
     const resetTimeStr = accountData ? (accountData[`${prefix}ResetTime`] || fivePool?.resetTime) : ((liveStatus as any)[`${prefix}ResetTime`] || fivePool?.resetTime);
@@ -1183,28 +1260,28 @@ async function executePrewarmRequest(
     if (diffMs !== undefined && diffMs > 0 && diffMs < 5 * 3600 * 1000 - 15 * 60 * 1000) {
       const waitMin = Math.ceil(diffMs / 60000);
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} 5-hour quota timer is already active (${waitMin}m remaining).`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} 5-hour quota timer is already active (${waitMin}m remaining). Pre-warm requires a full 5-hour window.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} 5-hour quota timer is already active (${waitMin}m remaining). Pre-warm requires a full 5-hour window.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} 5-hour quota timer is already active (${waitMin}m remaining). Pre-warm requires a full 5-hour window.` } });
     }
     if (weekly !== undefined && weekly <= 0.05) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} weekly quota is exhausted.`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} weekly quota is exhausted.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} weekly quota is exhausted.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} weekly quota is exhausted.` } });
     }
   } else {
     if (weekly === undefined) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} requires reported weekly quota data before pre-warm.`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires reported weekly quota data before pre-warm.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires reported weekly quota data before pre-warm.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} requires reported weekly quota data before pre-warm.` } });
     }
     if (typeof weeklyMeasuredAt === "number" && Number.isFinite(weeklyMeasuredAt) && (weeklyMeasuredAt > Date.now() + 60_000 || Date.now() - weeklyMeasuredAt > 5 * 60_000)) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} requires fresh, reported weekly quota data before pre-warm.`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires fresh, reported weekly quota data before pre-warm.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} requires fresh, reported weekly quota data before pre-warm.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} requires fresh, reported weekly quota data before pre-warm.` } });
     }
     if (weekly < 99.9999) {
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} weekly quota is not 100% full (${weekly.toFixed(2)}%).`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} weekly quota is not 100% full (${weekly.toFixed(2)}%).` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} weekly quota is not 100% full (${weekly.toFixed(2)}%).` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} weekly quota is not 100% full (${weekly.toFixed(2)}%).` } });
     }
     const weeklyResetTimeStr = accountData ? (accountData[`${weeklyPrefix}ResetTime`] || weeklyPool?.resetTime) : ((liveStatus as any)[`${weeklyPrefix}ResetTime`] || weeklyPool?.resetTime);
@@ -1213,7 +1290,7 @@ async function executePrewarmRequest(
     if (weeklyDiffMs !== undefined && weeklyDiffMs > 0 && weeklyDiffMs < 168 * 3600 * 1000 - 1 * 3600 * 1000) {
       const waitHours = Math.ceil(weeklyDiffMs / 3600000);
       if (manual) appendBrokerLog(stateRoot, `[PREWARM] Skipped: ${prefix} weekly quota timer is already active (${waitHours}h remaining).`);
-      if (manual) emitNotification?.({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} weekly quota timer is already active (${waitHours}h remaining). Pre-warm requires a full 168-hour window.` });
+      if (manual) notify({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "warn", target: prefix, targetModel: resolved.model, account: resolvedAccount, status: "skipped", message: `${prefix} weekly quota timer is already active (${waitHours}h remaining). Pre-warm requires a full 168-hour window.` });
       return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: `${prefix} weekly quota timer is already active (${waitHours}h remaining). Pre-warm requires a full 168-hour window.` } });
     }
   }
@@ -1236,11 +1313,14 @@ async function executePrewarmRequest(
   const result: PrewarmResult = dispatched.spawned
     ? { ok: true, status: "dispatched", timerConfirmed: false, claimId, model: prefix, targetModel: resolved.model, account: resolvedAccount, cancelledEarly: dispatched.cancelledEarly, durationMs: dispatched.durationMs }
     : { ok: false, status: "failed", timerConfirmed: false, claimId, model: prefix, targetModel: resolved.model, account: resolvedAccount, cancelledEarly: dispatched.cancelledEarly, durationMs: dispatched.durationMs, error: dispatched.error ?? "Prewarm process did not start." };
-  state.windows[windowKey] = { windowId, status: dispatched.spawned ? "dispatched" : "failed", attemptedAt: Date.now(), claimId, error: result.error };
+  const consecutiveFailures = dispatched.spawned
+    ? 0
+    : (previous?.status === "failed" ? (previous.consecutiveFailures ?? 1) : 0) + 1;
+  state.windows[windowKey] = { windowId, status: dispatched.spawned ? "dispatched" : "failed", attemptedAt: Date.now(), claimId, error: result.error, consecutiveFailures };
   appendBrokerLog(stateRoot, `[PREWARM] Dispatch outcome: ok=${result.ok}, status=${result.status}${result.error ? `, error=${result.error}` : ""}`);
 
   if (dispatched.spawned) {
-    emitNotification?.({
+    notify({
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
       level: "info",
@@ -1296,7 +1376,7 @@ async function executePrewarmRequest(
 
         if (timerConfirmed) {
           appendBrokerLog(stateRoot, `[PREWARM] Post-prewarm verification CONFIRMED for target=${prefix}${acctSuffix}: postPct=${postPct ?? "n/a"}, postReset=${postResetIso ?? "n/a"}`);
-          emitNotification?.({
+          notify({
             id: crypto.randomUUID(),
             timestamp: new Date().toISOString(),
             level: "info",
@@ -1316,7 +1396,7 @@ async function executePrewarmRequest(
           retryTimer.unref?.();
         } else {
           appendBrokerLog(stateRoot, `[PREWARM] Post-prewarm verification UNCONFIRMED for target=${prefix}${acctSuffix}: postPct=${postPct ?? "n/a"}, postReset=${postResetIso ?? "n/a"}`);
-          emitNotification?.({
+          notify({
             id: crypto.randomUUID(),
             timestamp: new Date().toISOString(),
             level: "warn",
@@ -1330,7 +1410,7 @@ async function executePrewarmRequest(
         }
       } catch (err) {
         appendBrokerLog(stateRoot, `[PREWARM] Post-prewarm verification error for ${prefix}${acctSuffix}: ${errorMessage(err)}`);
-        emitNotification?.({
+        notify({
           id: crypto.randomUUID(),
           timestamp: new Date().toISOString(),
           level: "warn",
@@ -1350,7 +1430,7 @@ async function executePrewarmRequest(
     }, verifyDelayMs);
     verifyTimer.unref?.();
   } else {
-    emitNotification?.({
+    notify({
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
       level: "error",
@@ -1365,9 +1445,27 @@ async function executePrewarmRequest(
 
   const final = rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result });
   if (dispatched.spawned && !manual && mode === "once") {
-    const nextModes = { ...settings.settings.prewarmModes, [prefix]: "click" as const };
-    const reset = settingsStore.put({ expectedRevision: settings.revision, idempotencyKey: `once-reset-${claimId}`, settings: { ...settings.settings, prewarmModes: nextModes, prewarmMode: nextModes.antigravity } });
-    if (reset.status !== 200) result.error = "Prewarm dispatched, but Once mode could not reset because quota settings changed concurrently.";
+    if (effectiveMode.source === "account" && effectiveMode.accountKey && prefix !== "codex") {
+      const existingAcct = settings.settings.accountPrewarmModes?.[effectiveMode.accountKey] || {};
+      const nextAccountModes = {
+        ...(settings.settings.accountPrewarmModes || {}),
+        [effectiveMode.accountKey]: { ...existingAcct, [prefix]: "click" as const },
+      };
+      const reset = settingsStore.put({ expectedRevision: settings.revision, idempotencyKey: `once-reset-${claimId}`, settings: { ...settings.settings, accountPrewarmModes: nextAccountModes } });
+      if (reset.status !== 200) result.error = "Prewarm dispatched, but Once mode could not reset because quota settings changed concurrently.";
+    } else {
+      const nextModes = { ...settings.settings.prewarmModes, [prefix]: "click" as const };
+      const resolvedLower = resolvedAccount?.trim().toLowerCase();
+      let nextAccountModes = settings.settings.accountPrewarmModes;
+      if (resolvedLower && prefix !== "codex" && nextAccountModes?.[resolvedLower]?.[prefix] === "once") {
+        nextAccountModes = {
+          ...nextAccountModes,
+          [resolvedLower]: { ...nextAccountModes[resolvedLower], [prefix]: "click" as const },
+        };
+      }
+      const reset = settingsStore.put({ expectedRevision: settings.revision, idempotencyKey: `once-reset-${claimId}`, settings: { ...settings.settings, prewarmModes: nextModes, prewarmMode: nextModes.antigravity, ...(nextAccountModes ? { accountPrewarmModes: nextAccountModes } : {}) } });
+      if (reset.status !== 200) result.error = "Prewarm dispatched, but Once mode could not reset because quota settings changed concurrently.";
+    }
   }
   return final;
 }
@@ -1416,8 +1514,15 @@ function trimTextFileToTail(filePath: string, maxBytes: number, keepBytes: numbe
     fs.closeSync(fd);
   }
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, trimmed, "utf8");
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.writeFileSync(tmp, trimmed, "utf8");
+    fs.renameSync(tmp, filePath);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+    try {
+      fs.writeFileSync(filePath, trimmed, "utf8");
+    } catch {}
+  }
 }
 
 async function readTailLogLines(filePath: string, maxLines: number, maxReadBytes = 256 * 1024): Promise<string[]> {
@@ -1639,10 +1744,10 @@ async function runAgyPrewarmWithAccount(
       return { spawned: false, durationMs: Date.now() - startedAt, error: "Antigravity CLI (agy.exe) was not found." };
     }
 
-    const agyArgs = [
+    const buildAgyArgs = (includeEffort: boolean): string[] => [
       "-p", PREWARM_ENGLISH_PROMPT,
       "--model", model,
-      "--effort", "low",
+      ...(includeEffort ? ["--effort", "low"] : []),
       "--disable-slash-commands",
       "--output-format", "stream-json",
       "--print-timeout", "60s",
@@ -1662,106 +1767,133 @@ async function runAgyPrewarmWithAccount(
         envVars.USERPROFILE = isolatedHome;
         envVars.HOME = isolatedHome;
         envVars.APPDATA = isolatedRoamingDir;
+        envVars.XDG_CONFIG_HOME = isolatedRoamingDir;
+        if (process.platform === "win32") {
+          const parsedHome = path.parse(isolatedHome);
+          if (parsedHome.root) {
+            envVars.HOMEDRIVE = parsedHome.root.replace(/[\\\/]+$/, "");
+            envVars.HOMEPATH = isolatedHome.slice(envVars.HOMEDRIVE.length) || "\\";
+          }
+        }
       }
     }
 
-    appendBrokerLog(stateRoot, `[PREWARM] Spawning agy direct (no-console): "${agyBin}" -p "${PREWARM_ENGLISH_PROMPT}" --model "${model}" --effort low --output-format stream-json (target=${target}, account=${targetAccount})`);
-    return await new Promise((resolve) => {
-      let settled = false;
-      let procClosed = false;
-      const finish = (res: { spawned: boolean; cancelledEarly?: boolean; error?: string }) => {
-        if (settled) return;
-        settled = true;
-        resolve({ ...res, durationMs: Date.now() - startedAt });
-      };
+    const runAttempt = (includeEffort: boolean): Promise<{ spawned: boolean; cancelledEarly?: boolean; durationMs?: number; error?: string; rawOutput?: string }> => {
+      const agyArgs = buildAgyArgs(includeEffort);
+      appendBrokerLog(stateRoot, `[PREWARM] Spawning agy direct (no-console): "${agyBin}" -p "${PREWARM_ENGLISH_PROMPT}" --model "${model}"${includeEffort ? " --effort low" : ""} --output-format stream-json (target=${target}, account=${targetAccount})`);
+      return new Promise((resolve) => {
+        let settled = false;
+        let procClosed = false;
+        const finish = (res: { spawned: boolean; cancelledEarly?: boolean; error?: string; rawOutput?: string }) => {
+          if (settled) return;
+          settled = true;
+          resolve({ ...res, durationMs: Date.now() - startedAt });
+        };
 
-      const proc = cp.spawn(agyBin, agyArgs, {
-        cwd: prewarmCwd,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(agyBin),
-        env: envVars,
-      });
-      let lineBuf = "";
-      const chunks: Buffer[] = [];
-      let cancelled = false;
-      let turnAccepted = false;
-
-      const waitCloseThenFinish = (res: { spawned: boolean; cancelledEarly?: boolean; error?: string }) => {
-        if (procClosed) {
-          finish(res);
-          return;
-        }
-        const closeFallback = setTimeout(() => finish(res), 1500);
-        closeFallback.unref?.();
-        proc.once("close", () => {
-          clearTimeout(closeFallback);
-          finish(res);
+        const proc = cp.spawn(agyBin, agyArgs, {
+          cwd: prewarmCwd,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(agyBin),
+          env: envVars,
         });
-      };
+        let lineBuf = "";
+        const chunks: Buffer[] = [];
+        let cancelled = false;
+        let turnAccepted = false;
 
-      const tryInstantCancel = (reason: string) => {
-        if (cancelled) return;
-        cancelled = true;
-        turnAccepted = true;
-        appendBrokerLog(stateRoot, `[PREWARM] agy response started (${reason}, +${Date.now() - startedAt}ms) -> cancelling immediately to save quota.`);
-        killProcessTreeWindows(proc.pid);
-        waitCloseThenFinish({ spawned: true, cancelledEarly: true });
-      };
+        const waitCloseThenFinish = (res: { spawned: boolean; cancelledEarly?: boolean; error?: string; rawOutput?: string }) => {
+          if (procClosed) {
+            finish(res);
+            return;
+          }
+          const closeFallback = setTimeout(() => finish(res), 1500);
+          closeFallback.unref?.();
+          proc.once("close", () => {
+            clearTimeout(closeFallback);
+            finish(res);
+          });
+        };
 
-      proc.stdout?.on("data", (chunk) => {
-        chunks.push(chunk);
-        lineBuf += chunk.toString("utf8");
-        const lines = lineBuf.split(/\r?\n/);
-        lineBuf = lines.pop() ?? "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const ev = JSON.parse(trimmed);
-            const stepType = ev.step_update?.step_type;
-            if (ev.event === "step_update" && (stepType === "agent_response" || stepType === "tool_call" || stepType === "action")) {
-              tryInstantCancel(`agent step '${stepType}' received`);
-              break;
-            }
-            if (ev.event === "result" && ev.result?.status === "SUCCESS") {
-              if (!cancelled) {
-                clearTimeout(maxWaitTimer);
-                appendBrokerLog(stateRoot, `[PREWARM] agy CLI completed result SUCCESS (+${Date.now() - startedAt}ms) without needing kill`);
-                waitCloseThenFinish({ spawned: true, cancelledEarly: false });
-              }
-              break;
-            }
-          } catch {}
-        }
-      });
-      proc.stderr?.on("data", (chunk) => chunks.push(chunk));
-      const maxWaitTimer = setTimeout(() => {
-        if (!cancelled) {
+        const tryInstantCancel = (reason: string) => {
+          if (cancelled) return;
+          cancelled = true;
+          turnAccepted = true;
+          appendBrokerLog(stateRoot, `[PREWARM] agy response started (${reason}, +${Date.now() - startedAt}ms) -> cancelling immediately to save quota.`);
           killProcessTreeWindows(proc.pid);
-          appendBrokerLog(stateRoot, `[PREWARM] agy CLI timed out after 60s for ${target}.`);
-          waitCloseThenFinish({ spawned: turnAccepted, error: turnAccepted ? undefined : "agy CLI timed out before model response started." });
-        }
-      }, 60000);
-      proc.once("error", (error) => {
-        procClosed = true;
-        clearTimeout(maxWaitTimer);
-        appendBrokerLog(stateRoot, `[PREWARM] agy CLI process error for ${target}: ${error.message}`);
-        finish({ spawned: false, error: error.message });
+          waitCloseThenFinish({ spawned: true, cancelledEarly: true });
+        };
+
+        proc.stdout?.on("data", (chunk) => {
+          chunks.push(chunk);
+          lineBuf += chunk.toString("utf8");
+          const lines = lineBuf.split(/\r?\n/);
+          lineBuf = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const ev = JSON.parse(trimmed);
+              const stepType = ev.step_update?.step_type;
+              if (ev.event === "step_update" && (stepType === "agent_response" || stepType === "tool_call" || stepType === "action")) {
+                tryInstantCancel(`agent step '${stepType}' received`);
+                break;
+              }
+              if (ev.event === "result" && ev.result?.status === "SUCCESS") {
+                if (!cancelled) {
+                  clearTimeout(maxWaitTimer);
+                  appendBrokerLog(stateRoot, `[PREWARM] agy CLI completed result SUCCESS (+${Date.now() - startedAt}ms) without needing kill`);
+                  waitCloseThenFinish({ spawned: true, cancelledEarly: false });
+                }
+                break;
+              }
+            } catch {}
+          }
+        });
+        proc.stderr?.on("data", (chunk) => chunks.push(chunk));
+        const maxWaitTimer = setTimeout(() => {
+          if (!cancelled) {
+            killProcessTreeWindows(proc.pid);
+            appendBrokerLog(stateRoot, `[PREWARM] agy CLI timed out after 60s for ${target}.`);
+            waitCloseThenFinish({ spawned: turnAccepted, error: turnAccepted ? undefined : "agy CLI timed out before model response started." });
+          }
+        }, 60000);
+        proc.once("error", (error) => {
+          procClosed = true;
+          clearTimeout(maxWaitTimer);
+          appendBrokerLog(stateRoot, `[PREWARM] agy CLI process error for ${target}: ${error.message}`);
+          finish({ spawned: false, error: error.message });
+        });
+        proc.once("close", (code) => {
+          procClosed = true;
+          clearTimeout(maxWaitTimer);
+          const output = Buffer.concat(chunks).toString("utf8").trim();
+          if (cancelled || code === 0) {
+            appendBrokerLog(stateRoot, `[PREWARM] agy CLI finished (exit=${code}, cancelledEarly=${cancelled}, +${Date.now() - startedAt}ms) for ${target} (${targetAccount}).`);
+            finish({ spawned: true, cancelledEarly: cancelled });
+          } else {
+            appendBrokerLog(stateRoot, `[PREWARM] agy CLI FAILED (exit=${code}) for ${target} (${targetAccount}). Output: ${output.slice(0, 300)}`);
+            finish({ spawned: false, error: `AGY exited with code ${code}: ${output.slice(0, 150)}`, rawOutput: output });
+          }
+        });
       });
-      proc.once("close", (code) => {
-        procClosed = true;
-        clearTimeout(maxWaitTimer);
-        const output = Buffer.concat(chunks).toString("utf8").trim();
-        if (cancelled || code === 0) {
-          appendBrokerLog(stateRoot, `[PREWARM] agy CLI finished (exit=${code}, cancelledEarly=${cancelled}, +${Date.now() - startedAt}ms) for ${target} (${targetAccount}).`);
-          finish({ spawned: true, cancelledEarly: cancelled });
-        } else {
-          appendBrokerLog(stateRoot, `[PREWARM] agy CLI FAILED (exit=${code}) for ${target} (${targetAccount}). Output: ${output.slice(0, 300)}`);
-          finish({ spawned: false, error: `AGY exited with code ${code}: ${output.slice(0, 150)}` });
-        }
-      });
-    });
+    };
+
+    const includeEffort = shouldPassAgyEffortFlag(model);
+    let outcome = await runAttempt(includeEffort);
+    if (!outcome.spawned && includeEffort && outcome.rawOutput && /--effort is not supported/i.test(outcome.rawOutput)) {
+      appendBrokerLog(stateRoot, `[PREWARM] Retrying ${target} without --effort flag for model ${model}`);
+      outcome = await runAttempt(false);
+    }
+    if (!outcome.spawned && outcome.rawOutput && /invalid model selection/i.test(outcome.rawOutput)) {
+      clearDiscoveredAgyModelsCache(stateRoot);
+    }
+    return {
+      spawned: outcome.spawned,
+      cancelledEarly: outcome.cancelledEarly,
+      durationMs: outcome.durationMs,
+      error: outcome.error,
+    };
   } finally {
     if (isolatedHome) {
       try { fs.rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}

@@ -2,11 +2,18 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 
+export interface AccountPrewarmModes {
+  antigravity?: "click" | "once" | "always";
+  argon?: "click" | "once" | "always";
+  opus?: "click" | "once" | "always";
+}
+
 export interface QuotaSettings {
   pollIntervalMs: number;
   notifyOnFull: boolean;
   prewarmMode: "click" | "once" | "always";
   prewarmModes: { antigravity: "click" | "once" | "always"; argon?: "click" | "once" | "always"; opus: "click" | "once" | "always"; codex: "click" | "once" | "always" };
+  accountPrewarmModes?: Record<string, AccountPrewarmModes>;
   notifications: Record<string, boolean>;
 }
 
@@ -63,6 +70,19 @@ export class QuotaSettingsStore {
     const stored = this.read();
     const incoming = input.settings;
     const legacyMode = incoming.prewarmModes ? undefined : incoming.prewarmMode;
+    const mergedAccountPrewarmModes: Record<string, AccountPrewarmModes> = {
+      ...(stored.settings.accountPrewarmModes || {}),
+    };
+    if (incoming.accountPrewarmModes && typeof incoming.accountPrewarmModes === "object" && !Array.isArray(incoming.accountPrewarmModes)) {
+      for (const [rawEmail, rawModes] of Object.entries(incoming.accountPrewarmModes)) {
+        const email = rawEmail.trim().toLowerCase();
+        if (!email || !rawModes || typeof rawModes !== "object" || Array.isArray(rawModes)) continue;
+        mergedAccountPrewarmModes[email] = {
+          ...(mergedAccountPrewarmModes[email] || {}),
+          ...rawModes,
+        };
+      }
+    }
     const normalized = sharedQuotaSettings.mergeQuotaSettings({
       ...stored.settings,
       ...incoming,
@@ -71,6 +91,7 @@ export class QuotaSettingsStore {
         : legacyMode
           ? { antigravity: legacyMode, argon: legacyMode, opus: legacyMode, codex: legacyMode }
           : stored.settings.prewarmModes,
+      accountPrewarmModes: mergedAccountPrewarmModes,
       notifications: { ...stored.settings.notifications, ...incoming.notifications },
     });
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ expectedRevision: input.expectedRevision, settings: normalized, initializeFrom: input.initializeFrom ?? null })).digest("hex");

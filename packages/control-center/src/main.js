@@ -41,7 +41,7 @@ const API = "http://127.0.0.1:" + BROKER_PORT;
 // ?broker= override in dev) so the label never lies about which process is up.
 {
   const _footer = document.getElementById("broker-footer");
-  if (_footer) _footer.textContent = `v0.15.0 · loopback ${BROKER_PORT}`;
+  if (_footer) _footer.textContent = `v0.16.0 · loopback ${BROKER_PORT}`;
   // Every endpoint label in the settings tab reflects the actual broker port
   // (BROKER_PORT), so dev ?broker=<port> runs never show a stale 37241 URL.
   const _setEndpoint = (id, value) => {
@@ -139,6 +139,7 @@ const state = {
   hubError: null,
   lastManualPrewarmAt: 0,
   seenPrewarmNotificationIds: new Set(),
+  activePrewarmAccount: "",
 };
 
 const defaults = [
@@ -220,9 +221,9 @@ function applyTheme(themeName) {
   const footerTheme = $("footer-version-theme");
   if (footerTheme) {
     const themeLabels = {
-      titanium: "Integrated Power v0.15.0 · Smoked Titanium Liquid Glass",
-      pearl: "Integrated Power v0.15.0 · Pearl White Liquid Glass",
-      cashmere: "Integrated Power v0.15.0 · Warm Cashmere Stone",
+      titanium: "Integrated Power v0.16.0 · Smoked Titanium Liquid Glass",
+      pearl: "Integrated Power v0.16.0 · Pearl White Liquid Glass",
+      cashmere: "Integrated Power v0.16.0 · Warm Cashmere Stone",
     };
     footerTheme.textContent = themeLabels[chosen] || themeLabels.titanium;
   }
@@ -2470,28 +2471,31 @@ async function refreshOnce({ force = false } = {}) {
               }
 
               const msg = item.message || item.title || (typeof item === "string" ? item : `프리웜: ${item.model || item.target || "모델"}`);
+              const windowLabel = item.window === "weekly" ? "주간 (168h)" : item.window === "5h" ? "5시간" : "";
+              const windowNotificationLabel = windowLabel ? `${windowLabel} ` : "";
+              const windowPrefix = windowLabel && !/^\[(?:5-hour|Weekly \(168h\))\]/.test(msg) ? `${windowLabel} ` : "";
               recordRecentEvent(msg);
               if (item.status === "verified" || item.timerConfirmed === true) {
-                showToast(`✅ [Pre-warm 확인] ${msg}`, false);
-                sendDesktopNotification("✅ [Integrated Power] 프리웜 타이머 시작 확인", msg);
+                showToast(`✅ [${windowPrefix}Pre-warm 확인] ${msg}`, false);
+                sendDesktopNotification(`✅ [Integrated Power] ${windowNotificationLabel}프리웜 타이머 시작 확인`, msg);
               } else if (item.status === "unconfirmed") {
-                showToast(`⚠️ [Pre-warm 미확인] ${msg}`, true);
-                sendDesktopNotification("⚠️ [Integrated Power] 프리웜 미확인", msg);
+                showToast(`⚠️ [${windowPrefix}Pre-warm 미확인] ${msg}`, true);
+                sendDesktopNotification(`⚠️ [Integrated Power] ${windowNotificationLabel}프리웜 미확인`, msg);
               } else if (item.status === "failed" || item.level === "error") {
                 if (!recentManual2500) {
-                  showToast(`⚠️ [Pre-warm 실패] ${msg}`, true);
-                  sendDesktopNotification("⚠️ [Integrated Power] 프리웜 실패", msg);
+                  showToast(`⚠️ [${windowPrefix}Pre-warm 실패] ${msg}`, true);
+                  sendDesktopNotification(`⚠️ [Integrated Power] ${windowNotificationLabel}프리웜 실패`, msg);
                 }
               } else if (item.status === "skipped" || item.level === "warn") {
                 if (!recentManual2500) {
-                  showToast(`ℹ️ [Pre-warm 건너뜀] ${msg}`, false);
+                  showToast(`ℹ️ [${windowPrefix}Pre-warm 건너뜀] ${msg}`, false);
                 }
               } else if (item.status === "dispatched") {
                 if (!recentManual3000) {
-                  showToast(`⚡ [Pre-warm 실행] ${msg}`, false);
+                  showToast(`⚡ [${windowPrefix}Pre-warm 실행] ${msg}`, false);
                 }
               } else {
-                showToast(`⚡ [Pre-warm] ${msg}`, false);
+                showToast(`⚡ [${windowPrefix}Pre-warm] ${msg}`, false);
               }
             }
             if (logsSectionActive()) void refreshLogs();
@@ -3896,17 +3900,80 @@ function setPollInterval(ms) {
   });
 }
 
-function getModelPrewarmMode(prefix) {
+function isIdeActiveAccountEmail(email) {
+  const lower = String(email || "").trim().toLowerCase();
+  if (!lower) return false;
+  const ts = state.tokenStatus;
+  if (ts?.activeIdeAccountEmail && String(ts.activeIdeAccountEmail).trim().toLowerCase() === lower) {
+    return true;
+  }
+  const acc = findAccountByEmail(ts?.accounts, lower);
+  return Boolean(acc?.isIdeActive);
+}
+
+function getModelPrewarmMode(prefix, accountEmail = state.activePrewarmAccount) {
+  if ((prefix === "antigravity" || prefix === "argon" || prefix === "opus") && accountEmail) {
+    const emailLower = String(accountEmail).trim().toLowerCase();
+    const override = state.quotaSettings.accountPrewarmModes?.[emailLower]?.[prefix];
+    if (override) return override;
+    if (isIdeActiveAccountEmail(emailLower)) {
+      return state.quotaSettings.prewarmModes[prefix] || "click";
+    }
+    return "click";
+  }
   return state.quotaSettings.prewarmModes[prefix] || "click";
 }
 
-function setModelPrewarmMode(prefix, mode) {
-  const previous = state.quotaSettings.prewarmModes[prefix];
-  state.quotaSettings = { ...state.quotaSettings, prewarmModes: { ...state.quotaSettings.prewarmModes, [prefix]: mode }, prewarmMode: prefix === "antigravity" ? mode : state.quotaSettings.prewarmMode };
+function setModelPrewarmMode(prefix, mode, accountEmail = state.activePrewarmAccount) {
+  const previousPrewarmModes = { ...state.quotaSettings.prewarmModes };
+  const previousPrewarmMode = state.quotaSettings.prewarmMode;
+  const previousAccountPrewarmModes = state.quotaSettings.accountPrewarmModes
+    ? JSON.parse(JSON.stringify(state.quotaSettings.accountPrewarmModes))
+    : {};
+
+  const isAccountScoped = Boolean((prefix === "antigravity" || prefix === "argon" || prefix === "opus") && accountEmail);
+  const emailLower = isAccountScoped ? String(accountEmail).trim().toLowerCase() : "";
+  let nextPrewarmModes = { ...state.quotaSettings.prewarmModes };
+  let nextPrewarmMode = state.quotaSettings.prewarmMode;
+  let nextAccountModes = state.quotaSettings.accountPrewarmModes
+    ? { ...state.quotaSettings.accountPrewarmModes }
+    : {};
+
+  if (isAccountScoped && emailLower) {
+    nextAccountModes = {
+      ...nextAccountModes,
+      [emailLower]: {
+        ...(nextAccountModes[emailLower] || {}),
+        [prefix]: mode,
+      },
+    };
+    if (isIdeActiveAccountEmail(emailLower)) {
+      nextPrewarmModes[prefix] = mode;
+      if (prefix === "antigravity") nextPrewarmMode = mode;
+    }
+  } else {
+    nextPrewarmModes[prefix] = mode;
+    if (prefix === "antigravity") nextPrewarmMode = mode;
+  }
+
+  state.quotaSettings = {
+    ...state.quotaSettings,
+    prewarmModes: nextPrewarmModes,
+    prewarmMode: nextPrewarmMode,
+    accountPrewarmModes: nextAccountModes,
+  };
   renderPrewarmToolbar(state.activePrewarmTarget || "all");
-  void saveQuotaSettings({ message: `${prefix} 프리웜 모드가 '${mode}'(으)로 설정되었습니다.` }).then((saved) => {
-    if (!saved && state.quotaSettings.prewarmModes[prefix] === mode) {
-      state.quotaSettings.prewarmModes[prefix] = previous || "click";
+  const msg = isAccountScoped
+    ? `${accountEmail} · ${prefix} 프리웜 모드가 '${mode}'(으)로 설정되었습니다.`
+    : `${prefix} 프리웜 모드가 '${mode}'(으)로 설정되었습니다.`;
+  void saveQuotaSettings({ message: msg }).then((saved) => {
+    if (!saved) {
+      state.quotaSettings = {
+        ...state.quotaSettings,
+        prewarmModes: previousPrewarmModes,
+        prewarmMode: previousPrewarmMode,
+        accountPrewarmModes: previousAccountPrewarmModes,
+      };
       renderPrewarmToolbar(state.activePrewarmTarget || "all");
     }
   });
@@ -3914,6 +3981,7 @@ function setModelPrewarmMode(prefix, mode) {
 
 function openPrewarmModal(targetKey = "all", accountEmail = "") {
   state.activePrewarmTarget = targetKey;
+  state.activePrewarmAccount = String(accountEmail || "").trim();
   const modal = $("prewarm-settings-modal");
   if (!modal) return;
   const titleEl = $("prewarm-modal-title");
@@ -3943,6 +4011,7 @@ function closePrewarmModal() {
   if (!modal) return;
   modal.classList.add("hidden");
   state.activePrewarmTarget = "all";
+  state.activePrewarmAccount = "";
   renderPrewarmToolbar("all");
 }
 

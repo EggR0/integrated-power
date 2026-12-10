@@ -48,6 +48,64 @@ async function testAsync(name, fn) {
   }
 }
 
+async function testAntigravityRecoveryNotificationPreference() {
+  const Module = require("module");
+  const originalLoad = Module._load;
+  let enabled;
+  let dryRunCalls = 0;
+  let informationMessages = 0;
+  let repairCalls = 0;
+  const handlers = new Map();
+  const vscodeMock = {
+    env: { appName: "Antigravity IDE" },
+    workspace: { getConfiguration: () => ({ get: (_key, fallback) => enabled ?? fallback }) },
+    window: {
+      showInformationMessage: () => { informationMessages++; return Promise.resolve(undefined); },
+      showWarningMessage: () => Promise.resolve(undefined),
+      showErrorMessage: () => Promise.resolve(undefined),
+    },
+    commands: { registerCommand: (name, callback) => { handlers.set(name, callback); return { dispose() {} }; } },
+    Disposable: class { constructor(dispose) { this.dispose = dispose; } },
+  };
+  Module._load = function(request, parent, isMain) {
+    if (request === "vscode") return vscodeMock;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  const modulePath = require.resolve("../out/AntigravityHistorySync");
+  delete require.cache[modulePath];
+  try {
+    const { AntigravityHistorySyncManager: Manager } = require(modulePath);
+    const context = { extensionPath: extensionRoot, subscriptions: [] };
+    const manager = new Manager(context);
+    manager.runDryRun = async () => { dryRunCalls++; return { status: "ok", missing_count: 1 }; };
+    await manager.checkPendingRecovery();
+    assert.strictEqual(dryRunCalls, 0, "default-off background checks must not run recovery detection");
+    assert.strictEqual(informationMessages, 0, "default-off background checks must not show notifications");
+
+    enabled = true;
+    await manager.checkPendingRecovery();
+    await Promise.resolve();
+    assert.strictEqual(dryRunCalls, 1, "opt-in background checks run recovery detection");
+    assert.strictEqual(informationMessages, 1, "opt-in background checks show one recovery notification");
+
+    let syncOptions;
+    manager.runSync = async (options) => { syncOptions = options; return { status: "ok" }; };
+    manager.promptAndExecuteRepairAndRestart = async () => { repairCalls++; };
+    Manager.instance = manager;
+    const registration = Manager.register(context);
+    await handlers.get("integratedPower.antigravity.syncHistory")();
+    await handlers.get("integratedPower.antigravity.repairAndRestart")();
+    assert.deepStrictEqual(syncOptions, { userTriggered: true, force: true }, "manual sync stays callable with notifications disabled");
+    assert.strictEqual(repairCalls, 1, "manual repair command stays callable");
+    registration.dispose();
+    Manager.instance = null;
+    console.log("ok - Antigravity recovery notification runtime preference and manual commands");
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[modulePath];
+  }
+}
+
 test("EggR workspace identity is stable across Windows paths and Git URL forms", () => {
   const storageRoot = "C:\\Users\\tester\\AppData\\Local\\EggR\\state";
   const folderPath = "C:\\Projects\\Example";
@@ -236,6 +294,18 @@ test("package uses the EggR0 publisher and canonical public repository", () => {
   assert.ok(!readme.includes("게시 전에는"));
 });
 
+test("automatic Antigravity recovery notifications are opt-in while manual history actions stay available", () => {
+  const manifest = JSON.parse(readText("package.json"));
+  const historySource = readText("src", "AntigravityHistorySync.ts");
+  const notificationSetting = manifest.contributes?.configuration?.properties?.["integratedPower.antigravity.autoRecoveryNotifications"];
+
+  assert.strictEqual(notificationSetting?.type, "boolean");
+  assert.strictEqual(notificationSetting?.default, false, "background recovery notifications must be disabled by default");
+  assert.ok(historySource.includes("autoRecoveryNotifications"), "background recovery prompt must read the opt-in setting");
+  assert.ok(historySource.includes("runSync({ userTriggered: true, force: true })"), "manual sync command must remain enabled");
+  assert.ok(historySource.includes("promptAndExecuteRepairAndRestart()"), "explicit repair action must remain available");
+});
+
 test("configuration center keeps three independent setup models", () => {
   const modelSource = readText("src", "configurationModel.ts");
   const centerSource = readText("src", "ConfigurationCenter.ts");
@@ -276,11 +346,10 @@ test("configuration center keeps three independent setup models", () => {
 test("extension README identifies the Antigravity IDE product boundary", () => {
   const readme = readText("README.md");
 
-  assert.ok(readme.includes("Antigravity IDE 전용 확장 프로그램"));
   assert.ok(readme.includes("%LOCALAPPDATA%\\Programs\\Antigravity IDE\\bin\\antigravity-ide.cmd"));
   assert.ok(readme.includes("%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe"));
-  assert.ok(readme.includes("Codex용 확장도 아니다"));
-  assert.ok(!readme.includes("comprehensive VS Code extension"));
+  assert.ok(readme.includes('antigravity-ide.cmd" --install-extension'), "Antigravity installation uses the IDE-specific CLI");
+  assert.ok(readme.includes("code --install-extension"), "VS Code extension installation remains documented");
 });
 
 test("dashboard activation does not silently install or overwrite the EggR orchestrator", () => {
@@ -640,7 +709,8 @@ function writePluginFixture(root, pluginName, skillName, version, extraManifest 
   );
 }
 
-runPluginDistributionTests()
+testAntigravityRecoveryNotificationPreference()
+  .then(() => runPluginDistributionTests())
   .then(() => console.log("headless tests passed"))
   .catch(() => {
     process.exitCode = 1;

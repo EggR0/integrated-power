@@ -5,6 +5,7 @@ import * as cp from 'child_process';
 import { createHash } from 'crypto';
 import type { AccountQuotaInfo, GcpProjectQuotaInfo, QuotaPoolStatus } from './types';
 import { resolveIntegratedPowerStateRoot } from './storagePath';
+import { parseAvailableModelsPayload, setDiscoveredAgyModels, type AgyModelInfo } from './broker/agyModelResolver';
 
 const API_BASE = 'https://daily-cloudcode-pa.googleapis.com/v1internal';
 const OAUTH_URL = 'https://oauth2.googleapis.com/token';
@@ -67,6 +68,8 @@ export class AgyQuotaClient {
   private static prewarmBaselineOverride?: string;
   private static clientSecretsCache = new Map<string, { mtimeMs: number; secrets: string[] }>();
   private static agyVersionCache = new Map<string, { mtimeMs: number; version: string }>();
+  private static availableModelsCache = new Map<string, { fetchedAt: number; models: AgyModelInfo[]; raw?: any }>();
+  private static readonly AVAILABLE_MODELS_TTL_MS = 30 * 60 * 1000;
   private extensionPath: string;
 
   constructor(extensionPath: string = __dirname) {
@@ -451,13 +454,53 @@ export class AgyQuotaClient {
     }
   }
 
+  /**
+   * Classifies a Cloud Code quota group or bucketId into canonical provider families.
+   */
+  public static classifyQuotaGroup(displayName: string, bucketId?: string): 'argon' | 'gemini' | 'claude' | undefined {
+    const label = (displayName || '').toLowerCase();
+    const bid = (bucketId || '').toLowerCase();
+    if (label.includes('argon') || bid.startsWith('argon')) return 'argon';
+    if (
+      label.includes('claude') ||
+      label.includes('opus') ||
+      label.includes('sonnet') ||
+      bid.startsWith('3p') ||
+      bid.startsWith('claude')
+    ) {
+      return 'claude';
+    }
+    if (
+      label.includes('gemini') ||
+      label.includes('neon') ||
+      label.includes('carbon') ||
+      label.includes('hydrogen') ||
+      bid.startsWith('gemini')
+    ) {
+      return 'gemini';
+    }
+    return undefined;
+  }
+
+  /**
+   * Drops invalid or epoch-0 (`1970-01-01T00:00:00Z`) placeholder reset timestamps.
+   */
+  public static normalizeResetTime(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 86_400_000) return undefined;
+    return trimmed;
+  }
+
   private async agyVersion(agyPath: string): Promise<string> {
     const mtimeMs = this.getFileMtimeMs(agyPath);
     const cached = AgyQuotaClient.agyVersionCache.get(agyPath);
     if (cached && cached.mtimeMs === mtimeMs) {
       return cached.version;
     }
-    let version = '1.4.12';
+    let version = '1.5.25';
     try {
       const output = await this.execFileAsync(agyPath, ['--version'], {
         windowsHide: true,
@@ -466,7 +509,7 @@ export class AgyQuotaClient {
       const match = output.match(/\d+\.\d+\.\d+/);
       if (match) version = match[0];
     } catch {
-      version = '1.4.12';
+      version = '1.5.25';
     }
     AgyQuotaClient.agyVersionCache.set(agyPath, { mtimeMs, version });
     return version;
@@ -585,12 +628,80 @@ export class AgyQuotaClient {
             throw new Error('Cloud Code did not return a quota project.');
           }
 
-          const quotaRes = await executeWith401Recovery(`${API_BASE}:retrieveUserQuotaSummary`, {
-            project: accountRes.cloudaicompanionProject,
-          });
+          let quotaRes: any;
+          let quotaFetchError: unknown;
+          try {
+            quotaRes = await executeWith401Recovery(`${API_BASE}:retrieveUserQuotaSummary`, {
+              project: accountRes.cloudaicompanionProject,
+            });
+          } catch (err) {
+            quotaFetchError = err;
+          }
 
-          if (!Array.isArray(quotaRes.groups)) {
-            throw new Error('The quota response does not contain groups.');
+          const hasValidGroups = Boolean(quotaRes && Array.isArray(quotaRes.groups) && quotaRes.groups.length > 0);
+          const cachedCatalog = AgyQuotaClient.availableModelsCache.get(email);
+          const catalogStale = !cachedCatalog || (Date.now() - cachedCatalog.fetchedAt > AgyQuotaClient.AVAILABLE_MODELS_TTL_MS);
+          let rawModelsPayload = cachedCatalog?.raw;
+          if (catalogStale || !hasValidGroups) {
+            try {
+              const modelsRes = await executeWith401Recovery(`${API_BASE}:fetchAvailableModels`, {
+                project: accountRes.cloudaicompanionProject,
+              });
+              rawModelsPayload = modelsRes;
+              const parsedModels = parseAvailableModelsPayload(modelsRes);
+              AgyQuotaClient.availableModelsCache.set(email, {
+                fetchedAt: Date.now(),
+                models: parsedModels,
+                raw: modelsRes,
+              });
+              if (parsedModels.length > 0) {
+                setDiscoveredAgyModels(parsedModels);
+              }
+            } catch {
+              // Non-fatal: model catalog discovery must not break quota reporting
+            }
+          }
+
+          if (!hasValidGroups) {
+            const fallbackGroups: any[] = [];
+            const modelsMap = rawModelsPayload?.models && typeof rawModelsPayload.models === 'object'
+              ? (rawModelsPayload.models as Record<string, any>)
+              : undefined;
+            if (modelsMap) {
+              const pickModelQuota = (matcher: (id: string, entry: any) => boolean) => {
+                for (const [id, entry] of Object.entries(modelsMap)) {
+                  if (!entry || typeof entry !== 'object') continue;
+                  if (matcher(id.toLowerCase(), entry) && typeof entry.quotaInfo?.remainingFraction === 'number') {
+                    return {
+                      remainingFraction: entry.quotaInfo.remainingFraction,
+                      resetTime: AgyQuotaClient.normalizeResetTime(entry.quotaInfo.resetTime),
+                    };
+                  }
+                }
+                return undefined;
+              };
+              const gemFallback = pickModelQuota((id) => (id.includes('gemini-4') || id.includes('gemini-')) && !id.includes('argon') && !id.startsWith('tab_'));
+              if (gemFallback) {
+                fallbackGroups.push({
+                  displayName: 'Gemini Models',
+                  buckets: [{ bucketId: 'gemini-5h', window: '5h', ...gemFallback }],
+                });
+              }
+              const claudeFallback = pickModelQuota((id) => id.includes('claude'));
+              if (claudeFallback) {
+                fallbackGroups.push({
+                  displayName: 'Claude and GPT models',
+                  buckets: [{ bucketId: '3p-5h', window: '5h', ...claudeFallback }],
+                });
+              }
+            }
+            if (fallbackGroups.length > 0) {
+              quotaRes = { groups: fallbackGroups };
+            } else if (quotaFetchError) {
+              throw quotaFetchError;
+            } else {
+              throw new Error('The quota response does not contain groups.');
+            }
           }
 
           // Extract bucket percentages
@@ -609,22 +720,21 @@ export class AgyQuotaClient {
 
           for (const group of quotaRes.groups) {
             const label = group.displayName || '';
-            const isArgon = label.includes('Argon');
-            const isGemini = !isArgon && label.includes('Gemini');
-            const isClaude = label.includes('Claude') || label.includes('Opus');
-
             for (const bucket of group.buckets || []) {
+              const family = AgyQuotaClient.classifyQuotaGroup(label, bucket.bucketId);
+              if (!family) continue;
               const pct = typeof bucket.remainingFraction === 'number' && bucket.remainingFraction >= 0 && bucket.remainingFraction <= 1
                 ? bucket.remainingFraction * 100
                 : undefined;
+              const resetTime = AgyQuotaClient.normalizeResetTime(bucket.resetTime);
               if (bucket.window === '5h') {
-                if (isArgon && argon5h === undefined) { argon5h = pct; argon5hReset = bucket.resetTime; }
-                else if (isGemini && gemini5h === undefined) { gemini5h = pct; gemini5hReset = bucket.resetTime; }
-                else if (isClaude && opus5h === undefined) { opus5h = pct; opus5hReset = bucket.resetTime; }
+                if (family === 'argon' && argon5h === undefined) { argon5h = pct; argon5hReset = resetTime; }
+                else if (family === 'gemini' && gemini5h === undefined) { gemini5h = pct; gemini5hReset = resetTime; }
+                else if (family === 'claude' && opus5h === undefined) { opus5h = pct; opus5hReset = resetTime; }
               } else if (bucket.window === 'weekly' || bucket.window === '7d') {
-                if (isArgon && argonWeekly === undefined) { argonWeekly = pct; argonWeeklyReset = bucket.resetTime; }
-                else if (isGemini && geminiWeekly === undefined) { geminiWeekly = pct; geminiWeeklyReset = bucket.resetTime; }
-                else if (isClaude && opusWeekly === undefined) { opusWeekly = pct; opusWeeklyReset = bucket.resetTime; }
+                if (family === 'argon' && argonWeekly === undefined) { argonWeekly = pct; argonWeeklyReset = resetTime; }
+                else if (family === 'gemini' && geminiWeekly === undefined) { geminiWeekly = pct; geminiWeeklyReset = resetTime; }
+                else if (family === 'claude' && opusWeekly === undefined) { opusWeekly = pct; opusWeeklyReset = resetTime; }
               }
             }
           }
@@ -720,7 +830,7 @@ export class AgyQuotaClient {
                 projectId: projId,
                 label: projData.label || 'agya (Vertex AI)',
                 vertexAiStatus: su.state === 'ENABLED' ? 'enabled' : 'disabled',
-                models: projData.models || ['gemini-4-argon-high', 'gemini-2.0-flash', 'gemini-1.5-pro'],
+                models: projData.models || ['gemini-4-neon-high', 'gemini-4-carbon-low', 'gemini-4-hydrogen-low'],
                 authType: 'adc',
                 accountEmail: activeIdeAccount || activeAgy2Account || 'ADC User',
                 fetchedAt: Date.now(),

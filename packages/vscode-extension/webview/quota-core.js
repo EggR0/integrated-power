@@ -63,6 +63,7 @@ var IPQuota = (() => {
     localServerBadge: () => localServerBadge,
     mergeQuotaSettings: () => mergeQuotaSettings,
     modelDiscoveryUrls: () => modelDiscoveryUrls,
+    normalizeAccountPrewarmModes: () => normalizeAccountPrewarmModes,
     normalizeModelPrewarmModes: () => normalizeModelPrewarmModes,
     normalizePrewarmMode: () => normalizePrewarmMode,
     parseExternalPayload: () => parseExternalPayload,
@@ -1024,12 +1025,30 @@ var IPQuota = (() => {
     notifyOnFull: true,
     prewarmMode: "click",
     prewarmModes: Object.freeze({ antigravity: "click", argon: "click", opus: "click", codex: "click" }),
+    accountPrewarmModes: Object.freeze({}),
     notifications: QUOTA_NOTIFICATION_DEFAULTS
   });
   function clampPollInterval(value) {
     const number = Number(value);
     if (!Number.isFinite(number)) return DEFAULT_POLL_INTERVAL_MS;
     return Math.min(Math.max(Math.round(number), MIN_POLL_INTERVAL_MS), MAX_POLL_INTERVAL_MS);
+  }
+  function normalizeAccountPrewarmModes(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result = {};
+    for (const [rawEmail, rawModes] of Object.entries(raw)) {
+      const email = rawEmail.trim().toLowerCase();
+      if (!email || !rawModes || typeof rawModes !== "object" || Array.isArray(rawModes)) continue;
+      const modeObj = rawModes;
+      const normalized = {};
+      if (modeObj.antigravity !== void 0) normalized.antigravity = normalizePrewarmMode(modeObj.antigravity);
+      if (modeObj.argon !== void 0) normalized.argon = normalizePrewarmMode(modeObj.argon);
+      if (modeObj.opus !== void 0) normalized.opus = normalizePrewarmMode(modeObj.opus);
+      if (Object.keys(normalized).length > 0) {
+        result[email] = { ...result[email] || {}, ...normalized };
+      }
+    }
+    return result;
   }
   function mergeQuotaSettings(partial) {
     const source = partial && typeof partial === "object" ? partial : {};
@@ -1049,6 +1068,7 @@ var IPQuota = (() => {
       notifyOnFull: typeof source.notifyOnFull === "boolean" ? source.notifyOnFull : QUOTA_SETTINGS_DEFAULTS.notifyOnFull,
       prewarmMode: prewarmModes.antigravity,
       prewarmModes,
+      accountPrewarmModes: normalizeAccountPrewarmModes(source.accountPrewarmModes),
       notifications: Object.fromEntries(Object.entries(QUOTA_NOTIFICATION_DEFAULTS).map(([key, defaultValue]) => [
         key,
         typeof notifications[key] === "boolean" ? notifications[key] : defaultValue
