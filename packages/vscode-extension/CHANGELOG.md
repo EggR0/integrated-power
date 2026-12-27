@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.17.0] - 2026-12-27
+
+### Added & Changed
+
+- **Free-Placement & Resizable Snap-to-Grid Token Card Canvas (`packages/control-center`)**:
+  - Enabled always-active direct drag-to-move (5px threshold) and right/bottom/corner resize handles on `#view-tokens` (desktop `> 520px`) with a theme-aware 12-column × 24px snap-to-grid background, live snap preview, collision push-down, `배치 초기화` reset button when custom layout exists, `localStorage["ip_token_grid_layout"]` persistence, `@container provider-card` responsive internals, and hidden scrollbars / zero drag-scroll overflow.
+- **Top-Priority Quota View, Hide/Restore Controls & Independent 5h/Weekly Pre-warm (`packages/control-center`, `packages/shared/quota`, `packages/vscode-extension`)**:
+  - Promoted `쿼터 상세 보기` to the top of `#view-tokens`, added card & per-section `숨기기` / `#hidden-panels-bar` restore chips, separated `5시간` and `주간` automatic pre-warm settings (removing Argon 4 pre-warm), and aligned Weekly manual `Pre-warm` triggers on `.quota-window-footer`.
+- **Quota-Scheduled Hub Todo Auto-Dispatch & Mid-Execution Resume (`packages/shared/hub`, `packages/vscode-extension/src/broker`)**:
+  - Added quota-scheduled todo execution (`next_5h_reset`, `next_weekly_reset`, `when_quota_available`) and mid-execution quota-exhaustion detection with automatic reschedule and Codex `thread/resume` / git worktree continuation.
+- **In-Webview Broker Self-Restart & Stale Build Detection (`packages/control-center`, `packages/vscode-extension/src/broker`)**:
+  - Added `POST /v1/broker/restart`, offline-only top badge restart trigger, Settings manual restart, and `/health` `staleBuild` build-fingerprint detection.
+
+### Fixed
+
+- Fixed 13 IPCC & broker wiring/environment issues: CORS `PUT`/`DELETE` support, Hub `approveTodo()` handling, Playbook `+ 규칙 추가` modal, `#btn-open-token-detail`, manual task external-approval & prompt lookup, `#openai-status-tag` live status sync, browser/Tauri taskbar guard, autostart `targetKind` transparency, honest `AgyCliAdapter` reporting, Settings ring cleanup, and `test-hub-core.js` test alignment.
+
 ## [0.16.0] - 2026-12-10
 
 ### Changed

@@ -393,6 +393,75 @@ async function main() {
     assert.strictEqual(AgyQuotaClient.normalizeResetTime("1970-01-01T00:00:00Z"), undefined, "epoch-0 placeholder resetTime must be dropped");
     assert.strictEqual(AgyQuotaClient.normalizeResetTime("2026-12-05T18:09:09Z"), "2026-12-05T18:09:09Z", "real future resetTime must be preserved");
     console.log("Account extraction & dual/same-account propagation assertions passed");
+
+    // Verify transient Antigravity failure preserves last-known-good account/quota data
+    // while AgyNotAuthenticatedError clears it (fail-closed), and concurrent forceRefresh calls coalesce.
+    let transientAttempt = 0;
+    const transientMeasuredAt = new Date().toISOString();
+    class TransientFailureManager extends TokenManager {
+      async fetchCodexQuota() { return { codexPercentage: 88, codexWeeklyPercentage: 90 }; }
+      async fetchLocalLlmStatus() { return { localComputeStatus: { endpointHealth: "offline", programName: "Offline", loadedModels: [], gpus: [] } }; }
+      async fetchClaudeDirectUsage() { return { status: "no-data", today: {}, sevenDays: {}, sources: [], lastMeasuredAt: transientMeasuredAt, errors: [] }; }
+      async fetchAntigravityQuota() {
+        transientAttempt++;
+        if (transientAttempt === 1) {
+          return {
+            antigravityPercentage: 73.5,
+            antigravityWeeklyPercentage: 81.2,
+            activeAccountEmail: "user@example.com",
+            activeAgy2AccountEmail: "user@example.com",
+            accounts: {
+              "user@example.com": {
+                email: "user@example.com",
+                isIdeActive: false,
+                isAgy2Active: true,
+                antigravityPercentage: 73.5,
+                antigravityWeeklyPercentage: 81.2,
+                fetchedAt: Date.now(),
+              },
+            },
+            measuredAt: transientMeasuredAt,
+          };
+        }
+        if (transientAttempt === 2) {
+          throw new Error("Quota source timed out after 20000ms.");
+        }
+        const { AgyNotAuthenticatedError } = require(path.join(tempRoot, "AgyQuotaClient.js"));
+        throw new AgyNotAuthenticatedError("Sign in required.");
+      }
+    }
+    const transientMgr = new TransientFailureManager(host);
+    const firstGood = await transientMgr.getStatus(undefined, { refreshQuota: true, forceRefresh: true });
+    assert.strictEqual(firstGood.antigravityPercentage, 73.5);
+    assert.strictEqual(firstGood.activeAgy2AccountEmail, "user@example.com");
+    const duringTransient = await transientMgr.getStatus(undefined, { refreshQuota: true, forceRefresh: true });
+    assert.strictEqual(duringTransient.antigravityPercentage, 73.5, "transient failure preserves last-known-good Antigravity percentage");
+    assert.strictEqual(duringTransient.activeAgy2AccountEmail, "user@example.com", "transient failure preserves activeAgy2AccountEmail");
+    assert.ok(duringTransient.accounts && duringTransient.accounts["user@example.com"], "transient failure preserves accounts map");
+    assert.ok(duringTransient.errors.some((e) => e.includes("timed out")), "transient failure still surfaces the error");
+    const afterAuthError = await transientMgr.getStatus(undefined, { refreshQuota: true, forceRefresh: true });
+    assert.strictEqual(afterAuthError.antigravityPercentage, undefined, "auth failure clears last-known-good quota (fail-closed)");
+
+    let coalescedFetchCount = 0;
+    class ForceCoalesceManager extends TokenManager {
+      async fetchCodexQuota() { return { codexPercentage: 55 }; }
+      async fetchLocalLlmStatus() { return { localComputeStatus: { endpointHealth: "offline", programName: "Offline", loadedModels: [], gpus: [] } }; }
+      async fetchClaudeDirectUsage() { return { status: "no-data", today: {}, sevenDays: {}, sources: [], errors: [] }; }
+      async fetchAntigravityQuota() {
+        coalescedFetchCount++;
+        await new Promise((r) => setTimeout(r, 40));
+        return { antigravityPercentage: 64, measuredAt: new Date().toISOString() };
+      }
+    }
+    const coalesceMgr = new ForceCoalesceManager(host);
+    const [fc1, fc2] = await Promise.all([
+      coalesceMgr.getStatus(undefined, { refreshQuota: true, forceRefresh: true }),
+      coalesceMgr.getStatus(undefined, { refreshQuota: true, forceRefresh: true }),
+    ]);
+    assert.strictEqual(coalescedFetchCount, 1, "concurrent forceRefresh calls must coalesce onto the in-flight fetch");
+    assert.strictEqual(fc1.antigravityPercentage, 64);
+    assert.strictEqual(fc2.antigravityPercentage, 64);
+    console.log("Transient Antigravity preservation & forceRefresh coalescing assertions passed");
   } finally {
     Module._load = originalLoad;
     fs.rmSync(tempRoot, { recursive: true, force: true });

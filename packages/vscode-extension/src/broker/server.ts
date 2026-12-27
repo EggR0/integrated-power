@@ -61,6 +61,7 @@ export interface BrokerServerOptions {
   autoSchedule?: boolean;
   prewarmVerifyDelayMs?: number;
   prewarmVerifyRetryDelayMs?: number;
+  onRestartRequested?: () => Promise<void> | void;
 }
 
 interface PrewarmRequest {
@@ -271,11 +272,21 @@ function summarizeMissingModelGroups(tokenStatus: unknown): string {
   return parts.join("; ");
 }
 
+function computeBuildFingerprint(filePath: string): string | undefined {
+  try {
+    const stat = fs.statSync(filePath);
+    return `${Math.trunc(stat.mtimeMs)}:${stat.size}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function startBrokerServer(
   broker: IntegratedPowerBroker,
   requestedPort = 0,
   options: BrokerServerOptions = {},
 ): Promise<BrokerServerHandle> {
+  const bootBuildFingerprint = computeBuildFingerprint(__filename);
   const stateRoot = path.resolve(options.stateRoot ?? resolveIntegratedPowerStateRoot());
   const aiOpsStateRoot = path.resolve(options.aiOpsStateRoot ?? process.env.INTEGRATED_POWER_AI_OPS_STATE_ROOT ??
     (process.platform === "win32" ? "D:\\Workspace\\ai-ops\\state" : path.join(stateRoot, "ai-ops")));
@@ -284,6 +295,7 @@ export async function startBrokerServer(
   if (!broker.hubController) broker.hubController = hubController;
   const quotaSettingsStore = new QuotaSettingsStore(stateRoot);
   const readTokenStatus = options.tokenStatusReader ?? (() => scanLiveTokenStatus());
+  hubController.setTokenStatusReader(readTokenStatus);
   const dispatchPrewarm = options.prewarmDispatcher ?? ((target, model, root, account) => spawnPrewarm(target, model, root ?? stateRoot, account));
   const prewarmStatePath = path.join(stateRoot, "broker", "prewarm-arbitration.json");
   const quotaNotificationStatePath = path.join(stateRoot, "broker", "quota-notification-state.json");
@@ -313,21 +325,38 @@ export async function startBrokerServer(
     // loopback-only; the server never binds to a LAN/public interface.
     const origin = request.headers.origin;
     response.setHeader("Access-Control-Allow-Origin", origin || "*");
-    response.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
     response.setHeader("Access-Control-Allow-Headers", "content-type, mcp-protocol-version, authorization, x-requested-with");
     response.setHeader("Access-Control-Expose-Headers", "content-type, mcp-protocol-version");
     if (request.method === "OPTIONS") return send(response, 204, {});
     try {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       if (request.method === "GET" && url.pathname === "/health") {
+        const currentDiskFingerprint = computeBuildFingerprint(__filename);
         return send(response, 200, {
           ok: true,
           service: "integrated-power-broker",
           schemaVersion: BROKER_SCHEMA_VERSION,
           brokerVersion: brokerVersion(),
           brokerSource: "vscode-extension",
+          pid: process.pid,
+          restartSupported: Boolean(options.onRestartRequested),
+          buildFingerprint: bootBuildFingerprint,
+          diskBuildFingerprint: currentDiskFingerprint,
+          staleBuild: Boolean(bootBuildFingerprint && currentDiskFingerprint && bootBuildFingerprint !== currentDiskFingerprint),
           capabilities: BROKER_CAPABILITIES,
         });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/broker/restart") {
+        appendBrokerLog(stateRoot, `[BROKER] Restart requested via HTTP API (pid=${process.pid})`);
+        if (!options.onRestartRequested) {
+          return send(response, 501, { ok: false, error: "This broker host does not support self-restart." });
+        }
+        send(response, 202, { ok: true, restarting: true, previousPid: process.pid });
+        setTimeout(() => {
+          void Promise.resolve(options.onRestartRequested?.()).catch(() => undefined);
+        }, 150);
+        return;
       }
       if (request.method === "POST" && url.pathname === "/v1/notifications/quota-refill") {
         const input = await readJson(request, 64 * 1024) as { tokenStatus?: unknown };
@@ -631,7 +660,7 @@ export async function startBrokerServer(
           appendBrokerLog(stateRoot, `[AUTH] Active accounts updated: IDE=${ide || "none"}, 2.0=${agy2 || "none"}`);
         }
         logMissingGroups(tokenStatus);
-        return send(response, 200, { ok: true, forced: refreshed, tokenStatus });
+        return send(response, 200, { ok: true, forced: refreshed, refreshing: Boolean((tokenStatus as LiveTokenStatus)?.refreshing), tokenStatus });
       }
       if (url.pathname === "/v1/settings/quota" && request.method === "GET") {
         return send(response, 200, quotaSettingsStore.get());
@@ -788,7 +817,9 @@ export async function startBrokerServer(
       }
       if (request.method === "POST" && url.pathname === "/v1/hub/ingest") {
         const body = await readJson(request) as any;
-        const item = await hubController.ingestTodo(body);
+        const needsResetBaseline = body?.schedulePolicy === "next_5h_reset" || body?.schedulePolicy === "next_weekly_reset";
+        const tokenSnapshot = body?.tokenSnapshot ?? (needsResetBaseline ? await readTokenStatus().catch(() => undefined) : undefined);
+        const item = await hubController.ingestTodo({ ...body, tokenSnapshot });
         return send(response, 201, { ok: true, todo: item });
       }
       if (request.method === "POST" && url.pathname === "/v1/hub/todos/sync") {
@@ -797,17 +828,42 @@ export async function startBrokerServer(
       if (request.method === "GET" && url.pathname === "/v1/hub/todos") {
         return send(response, 200, { todos: hubController.getTodos() });
       }
+      if (request.method === "POST" && /^\/v1\/hub\/todos\/([^/]+)\/ready$/.test(url.pathname)) {
+        const match = url.pathname.match(/^\/v1\/hub\/todos\/([^/]+)\/ready$/)!;
+        const id = decodeURIComponent(match[1]);
+        return send(response, 200, { ok: true, todo: hubController.markTodoReady(id) });
+      }
+      if ((request.method === "POST" || request.method === "PATCH") && /^\/v1\/hub\/todos\/([^/]+)\/schedule$/.test(url.pathname)) {
+        const match = url.pathname.match(/^\/v1\/hub\/todos\/([^/]+)\/schedule$/)!;
+        const id = decodeURIComponent(match[1]);
+        const body = await readJson(request) as any;
+        const needsResetBaseline = body?.schedulePolicy === "next_5h_reset" || body?.schedulePolicy === "next_weekly_reset";
+        const tokenSnapshot = body?.tokenSnapshot ?? (needsResetBaseline ? await readTokenStatus().catch(() => undefined) : undefined);
+        return send(response, 200, { ok: true, todo: hubController.updateTodoSchedule(id, body, tokenSnapshot) });
+      }
       if (request.method === "POST" && /^\/v1\/hub\/todos\/([^/]+)\/clarify$/.test(url.pathname)) {
         const match = url.pathname.match(/^\/v1\/hub\/todos\/([^/]+)\/clarify$/)!;
         const id = decodeURIComponent(match[1]);
         const body = await readJson(request) as any;
         return send(response, 200, { ok: true, todo: await hubController.clarifyTodo(id, body) });
       }
+      if (request.method === "POST" && /^\/v1\/hub\/todos\/([^/]+)\/approve$/.test(url.pathname)) {
+        const match = url.pathname.match(/^\/v1\/hub\/todos\/([^/]+)\/approve$/)!;
+        const id = decodeURIComponent(match[1]);
+        const body = await readJson(request).catch(() => ({})) as any;
+        const tokenSnapshot = body?.tokenSnapshot ?? (body?.executeNow ? await readTokenStatus().catch(() => undefined) : undefined);
+        const res = await hubController.approveTodo(id, { tokenSnapshot, executeNow: Boolean(body?.executeNow) });
+        return send(response, 200, { ok: true, ...res });
+      }
       if (request.method === "POST" && /^\/v1\/hub\/todos\/([^/]+)\/dispatch$/.test(url.pathname)) {
         const match = url.pathname.match(/^\/v1\/hub\/todos\/([^/]+)\/dispatch$/)!;
         const id = decodeURIComponent(match[1]);
         const body = await readJson(request) as any;
         const tokenSnapshot = body?.tokenSnapshot ?? await readTokenStatus().catch(() => undefined);
+        if (body?.action === "approve") {
+          const res = await hubController.approveTodo(id, { tokenSnapshot, executeNow: Boolean(body?.executeNow) });
+          return send(response, 200, { ok: true, ...res });
+        }
         const res = await hubController.dispatchTodo(id, { ...body, tokenSnapshot });
         return send(response, 200, { ok: true, ...res });
       }
@@ -853,18 +909,24 @@ export async function startBrokerServer(
   const schedulerTimer = options.autoSchedule === false ? undefined : setInterval(() => {
     if (schedulerActive || serverClosed) return;
     const settingsSnapshot = quotaSettingsStore.get();
-    const hasArmedGlobal = Object.values(settingsSnapshot.settings.prewarmModes).some((mode) => mode !== "click");
+    const fiveHourModes = settingsSnapshot.settings.prewarmModes;
+    const weeklyModes = settingsSnapshot.settings.weeklyPrewarmModes;
+    const hasArmedGlobal = [fiveHourModes.antigravity, fiveHourModes.opus, fiveHourModes.codex, weeklyModes?.antigravity, weeklyModes?.opus, weeklyModes?.codex].some((mode) => mode && mode !== "click");
     const hasArmedAccount = Object.values(settingsSnapshot.settings.accountPrewarmModes || {}).some((entry) =>
-      Boolean(entry && Object.values(entry).some((mode) => mode && mode !== "click"))
+      Boolean(entry && [entry.antigravity, entry.opus].some((mode) => mode && mode !== "click"))
+    ) || Object.values(settingsSnapshot.settings.accountWeeklyPrewarmModes || {}).some((entry) =>
+      Boolean(entry && [entry.antigravity, entry.opus].some((mode) => mode && mode !== "click"))
     );
-    if (!settingsSnapshot.initialized || (!hasArmedGlobal && !hasArmedAccount)) return;
+    const hasArmedPrewarm = settingsSnapshot.initialized && (hasArmedGlobal || hasArmedAccount);
+    const hasScheduledTodos = hubController.hasScheduledTodos();
+    if (!hasArmedPrewarm && !hasScheduledTodos) return;
     if (Date.now() - lastSchedulerPoll < settingsSnapshot.settings.pollIntervalMs) return;
     lastSchedulerPoll = Date.now();
     schedulerActive = true;
     void (async () => {
       try {
         let forceRefreshForVerify = false;
-        if (!options.tokenStatusReader) {
+        if (!options.tokenStatusReader && hasArmedPrewarm) {
           try {
             const arb = readPrewarmState(prewarmStatePath);
             for (const [key, prev] of Object.entries(arb.windows)) {
@@ -883,46 +945,57 @@ export async function startBrokerServer(
         const hasAccounts = accountsObj && typeof accountsObj === "object" && !Array.isArray(accountsObj) && Object.keys(accountsObj).length > 0;
         const accountsToIterate: Array<string | undefined> = hasAccounts ? Object.keys(accountsObj) : [undefined];
 
-        for (const target of ["antigravity", "argon", "opus", "codex"] as const) {
-          if (target === "codex") {
-            const mode = settingsSnapshot.settings.prewarmModes.codex ?? "click";
-            if (mode === "click") continue;
-            await executePrewarmRequest(
-              { model: target, window: "5h", manual: false, account: undefined, idempotencyKey: crypto.randomUUID(), expectedSettingsRevision: settingsSnapshot.revision },
-              quotaSettingsStore,
-              prewarmStatePath,
-              readTokenStatus,
-              dispatchPrewarm,
-              status,
-              stateRoot,
-              emitPrewarmNotification,
-              serverClosedRef,
-              options,
-            );
-            continue;
-          }
+        if (hasArmedPrewarm) {
+          for (const target of ["antigravity", "opus", "codex"] as const) {
+            for (const windowType of ["5h", "weekly"] as const) {
+              if (target === "codex") {
+                const mode = windowType === "weekly"
+                  ? (settingsSnapshot.settings.weeklyPrewarmModes?.codex ?? "click")
+                  : (settingsSnapshot.settings.prewarmModes.codex ?? "click");
+                if (mode === "click") continue;
+                await executePrewarmRequest(
+                  { model: target, window: windowType, manual: false, account: undefined, idempotencyKey: crypto.randomUUID(), expectedSettingsRevision: settingsSnapshot.revision },
+                  quotaSettingsStore,
+                  prewarmStatePath,
+                  readTokenStatus,
+                  dispatchPrewarm,
+                  status,
+                  stateRoot,
+                  emitPrewarmNotification,
+                  serverClosedRef,
+                  options,
+                );
+                continue;
+              }
 
-          for (const account of accountsToIterate) {
-            const effective = resolveEffectivePrewarmMode(settingsSnapshot.settings, target, account, status);
-            if (effective.mode === "click") continue;
-            const accountData = account && hasAccounts ? accountsObj[account] : undefined;
-            const argonPct = accountData ? accountData.argonPercentage : (status as any).argonPercentage;
-            const argonWeeklyPct = accountData ? accountData.argonWeeklyPercentage : (status as any).argonWeeklyPercentage;
-            const autoWindow = target === "argon" && argonPct === undefined && argonWeeklyPct !== undefined ? "weekly" : "5h";
-            const outcome = await executePrewarmRequest(
-              { model: target, window: autoWindow, manual: false, account, idempotencyKey: crypto.randomUUID(), expectedSettingsRevision: settingsSnapshot.revision },
-              quotaSettingsStore,
-              prewarmStatePath,
-              readTokenStatus,
-              dispatchPrewarm,
-              status,
-              stateRoot,
-              emitPrewarmNotification,
-              serverClosedRef,
-              options,
-            );
-            if (effective.mode === "once" && effective.source === "global" && outcome.result.status === "dispatched") {
-              break;
+              for (const account of accountsToIterate) {
+                const effective = resolveEffectivePrewarmMode(settingsSnapshot.settings, target, account, status, windowType);
+                if (effective.mode === "click") continue;
+                const outcome = await executePrewarmRequest(
+                  { model: target, window: windowType, manual: false, account, idempotencyKey: crypto.randomUUID(), expectedSettingsRevision: settingsSnapshot.revision },
+                  quotaSettingsStore,
+                  prewarmStatePath,
+                  readTokenStatus,
+                  dispatchPrewarm,
+                  status,
+                  stateRoot,
+                  emitPrewarmNotification,
+                  serverClosedRef,
+                  options,
+                );
+                if (effective.mode === "once" && effective.source === "global" && outcome.result.status === "dispatched") {
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (hasScheduledTodos) {
+          const scheduleOutcomes = await hubController.evaluateScheduledTodos(status);
+          for (const entry of scheduleOutcomes) {
+            if (entry.dispatched) {
+              appendBrokerLog(stateRoot, `[HUB-SCHEDULER] Dispatched todo=${entry.todoId} via ${entry.provider} (${entry.reason})`);
             }
           }
         }
@@ -1016,7 +1089,52 @@ function resolveEffectivePrewarmMode(
   target: "antigravity" | "argon" | "opus" | "codex",
   account: string | undefined,
   status: LiveTokenStatus,
+  windowType: "5h" | "weekly" = "5h",
 ): { mode: "click" | "once" | "always"; source: "global" | "account" | "inactive-account"; accountKey?: string } {
+  if (windowType === "weekly") {
+    if (target === "argon") {
+      return { mode: "click", source: "global" };
+    }
+    if (target === "codex") {
+      return { mode: settings.weeklyPrewarmModes?.codex ?? "click", source: "global" };
+    }
+
+    const accountLower = account?.trim().toLowerCase();
+    const explicitAccountMode = accountLower
+      ? settings.accountWeeklyPrewarmModes?.[accountLower]?.[target]
+      : undefined;
+    if (explicitAccountMode !== undefined) {
+      return { mode: explicitAccountMode, source: "account", accountKey: accountLower };
+    }
+
+    if (!accountLower) {
+      return { mode: settings.weeklyPrewarmModes?.[target] ?? "click", source: "global" };
+    }
+
+    const ideEmail = String((status as any)?.activeIdeAccountEmail || "").trim().toLowerCase();
+    const accountsMap = (status as any)?.accounts;
+    const matchedKey = accountsMap && typeof accountsMap === "object" && !Array.isArray(accountsMap)
+      ? Object.keys(accountsMap).find((k) => k.toLowerCase() === accountLower)
+      : undefined;
+    const acctObj = matchedKey ? accountsMap[matchedKey] : undefined;
+    const hasExplicitIdeInfo = Boolean(ideEmail)
+      || Boolean(accountsMap && typeof accountsMap === "object" && !Array.isArray(accountsMap) && Object.values(accountsMap).some((a: any) => a && typeof a.isIdeActive === "boolean"));
+    const isIdeActive = Boolean(acctObj?.isIdeActive) || (Boolean(ideEmail) && accountLower === ideEmail);
+
+    if (isIdeActive) {
+      return { mode: settings.weeklyPrewarmModes?.[target] ?? "click", source: "global" };
+    }
+
+    if (!hasExplicitIdeInfo) {
+      const primaryFallback = String((status as any)?.activeAccountEmail || "").trim().toLowerCase();
+      if (primaryFallback && accountLower === primaryFallback) {
+        return { mode: settings.weeklyPrewarmModes?.[target] ?? "click", source: "global" };
+      }
+    }
+
+    return { mode: "click", source: "inactive-account" };
+  }
+
   if (target === "codex") {
     return { mode: settings.prewarmModes.codex ?? "click", source: "global" };
   }
@@ -1201,7 +1319,7 @@ async function executePrewarmRequest(
     return { httpStatus: 409, result: { ok: false, status: "skipped", timerConfirmed: false, model: resolved.target, targetModel: resolved.model, account: resolvedAccount, error: `Quota settings revision conflict; current revision is ${settings.revision}.` } };
   }
 
-  const effectiveMode = resolveEffectivePrewarmMode(settings.settings, resolved.target, resolvedAccount, liveStatus);
+  const effectiveMode = resolveEffectivePrewarmMode(settings.settings, resolved.target, resolvedAccount, liveStatus, windowType);
   const mode = effectiveMode.mode;
   if (!manual && (!settings.initialized || mode === "click")) {
     return { httpStatus: 200, result: { ok: true, status: "skipped", timerConfirmed: false, model: resolved.target, targetModel: resolved.model, account: resolvedAccount, error: "Automatic prewarm is not armed for this target." } };
@@ -1445,7 +1563,32 @@ async function executePrewarmRequest(
 
   const final = rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result });
   if (dispatched.spawned && !manual && mode === "once") {
-    if (effectiveMode.source === "account" && effectiveMode.accountKey && prefix !== "codex") {
+    if (windowType === "weekly") {
+      if (prefix !== "argon") {
+        if (effectiveMode.source === "account" && effectiveMode.accountKey && prefix !== "codex") {
+          const existingAcct = settings.settings.accountWeeklyPrewarmModes?.[effectiveMode.accountKey] || {};
+          const nextAccountWeeklyModes = {
+            ...(settings.settings.accountWeeklyPrewarmModes || {}),
+            [effectiveMode.accountKey]: { ...existingAcct, [prefix]: "click" as const },
+          };
+          const reset = settingsStore.put({ expectedRevision: settings.revision, idempotencyKey: `once-reset-${claimId}`, settings: { ...settings.settings, accountWeeklyPrewarmModes: nextAccountWeeklyModes } });
+          if (reset.status !== 200) result.error = "Prewarm dispatched, but Once mode could not reset because quota settings changed concurrently.";
+        } else {
+          const baseWeekly = settings.settings.weeklyPrewarmModes || { antigravity: "click" as const, opus: "click" as const, codex: "click" as const };
+          const nextWeeklyModes = { ...baseWeekly, [prefix]: "click" as const };
+          const resolvedLower = resolvedAccount?.trim().toLowerCase();
+          let nextAccountWeeklyModes = settings.settings.accountWeeklyPrewarmModes;
+          if (resolvedLower && prefix !== "codex" && nextAccountWeeklyModes?.[resolvedLower]?.[prefix] === "once") {
+            nextAccountWeeklyModes = {
+              ...nextAccountWeeklyModes,
+              [resolvedLower]: { ...nextAccountWeeklyModes[resolvedLower], [prefix]: "click" as const },
+            };
+          }
+          const reset = settingsStore.put({ expectedRevision: settings.revision, idempotencyKey: `once-reset-${claimId}`, settings: { ...settings.settings, weeklyPrewarmModes: nextWeeklyModes, ...(nextAccountWeeklyModes ? { accountWeeklyPrewarmModes: nextAccountWeeklyModes } : {}) } });
+          if (reset.status !== 200) result.error = "Prewarm dispatched, but Once mode could not reset because quota settings changed concurrently.";
+        }
+      }
+    } else if (effectiveMode.source === "account" && effectiveMode.accountKey && prefix !== "codex") {
       const existingAcct = settings.settings.accountPrewarmModes?.[effectiveMode.accountKey] || {};
       const nextAccountModes = {
         ...(settings.settings.accountPrewarmModes || {}),

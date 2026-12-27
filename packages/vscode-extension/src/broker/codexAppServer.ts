@@ -109,15 +109,33 @@ export class CodexAppServerAdapter implements AgentAdapter {
         clientInfo: { name: "integrated_power", title: "Integrated Power", version: "0.8.0" },
       });
       client.notify("initialized", {});
-      const thread = await client.request("thread/start", {
-        cwd: task.workspacePath,
-        ...(requestedModel ? { model: requestedModel } : {}),
-        approvalPolicy: "never",
-        sandbox: "workspaceWrite",
-        serviceName: "integrated_power",
-      });
+      let activeThreadId: string | undefined;
+      let thread: any;
+      if (task.linkedConversationId && task.linkedProvider === "openai.codex.app") {
+        try {
+          thread = await client.request("thread/resume", {
+            threadId: task.linkedConversationId,
+            cwd: task.workspacePath,
+            ...(requestedModel ? { model: requestedModel } : {}),
+            approvalPolicy: "never",
+            sandbox: "workspaceWrite",
+          });
+        } catch {
+          thread = undefined;
+        }
+      }
+      if (!thread?.thread?.id) {
+        thread = await client.request("thread/start", {
+          cwd: task.workspacePath,
+          ...(requestedModel ? { model: requestedModel } : {}),
+          approvalPolicy: "never",
+          sandbox: "workspaceWrite",
+          serviceName: "integrated_power",
+        });
+      }
       const threadId = thread?.thread?.id;
       if (typeof threadId !== "string") throw new Error("Codex app-server did not return a thread id.");
+      activeThreadId = threadId;
       this.running.set(task.id, { process: child, client, threadId });
       const turn = await client.request("turn/start", {
         threadId,
@@ -127,8 +145,15 @@ export class CodexAppServerAdapter implements AgentAdapter {
       });
       const turnId = turn?.turn?.id;
       if (typeof turnId === "string") this.running.set(task.id, { process: child, client, threadId, turnId });
-      const text = await client.collectTurn(threadId, turnId);
-      return { provider: this.provider, text, model: requestedModel };
+      try {
+        const text = await client.collectTurn(threadId, turnId);
+        return { provider: this.provider, text, model: requestedModel };
+      } catch (err: any) {
+        if (err && typeof err === "object" && activeThreadId && !err.sessionId) {
+          err.sessionId = activeThreadId;
+        }
+        throw err;
+      }
     } finally {
       clearTimeout(timeout);
       this.running.delete(task.id);
@@ -190,22 +215,29 @@ export class JsonRpcStdioClient {
 
   public async collectTurn(threadId: string, turnId?: string): Promise<string> {
     let text = "";
-    while (true) {
-      const message = await this.nextNotification();
-      if (message.method === "item/agentMessage/delta") {
-        const params = message.params ?? {};
-        if (!params.threadId || params.threadId === threadId) text += typeof params.delta === "string" ? params.delta : "";
+    try {
+      while (true) {
+        const message = await this.nextNotification();
+        if (message.method === "item/agentMessage/delta") {
+          const params = message.params ?? {};
+          if (!params.threadId || params.threadId === threadId) text += typeof params.delta === "string" ? params.delta : "";
+        }
+        if (message.method === "item/completed") {
+          const item = message.params?.item as { type?: string; text?: string } | undefined;
+          if (item?.type === "agentMessage" && typeof item.text === "string") text = item.text;
+        }
+        if (message.method === "turn/completed") {
+          const turn = message.params?.turn as { id?: string; status?: string; error?: { message?: string } } | undefined;
+          if (turnId && turn?.id && turn.id !== turnId) continue;
+          if (turn?.status !== "completed") throw new Error(turn?.error?.message ?? `Codex turn ${turn?.status ?? "failed"}.`);
+          return text.trim();
+        }
       }
-      if (message.method === "item/completed") {
-        const item = message.params?.item as { type?: string; text?: string } | undefined;
-        if (item?.type === "agentMessage" && typeof item.text === "string") text = item.text;
+    } catch (err: any) {
+      if (err && typeof err === "object" && text.trim() && !err.partialText) {
+        err.partialText = text.trim();
       }
-      if (message.method === "turn/completed") {
-        const turn = message.params?.turn as { id?: string; status?: string; error?: { message?: string } } | undefined;
-        if (turnId && turn?.id && turn.id !== turnId) continue;
-        if (turn?.status !== "completed") throw new Error(turn?.error?.message ?? `Codex turn ${turn?.status ?? "failed"}.`);
-        return text.trim();
-      }
+      throw err;
     }
   }
 

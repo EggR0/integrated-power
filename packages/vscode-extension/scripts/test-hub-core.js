@@ -235,6 +235,10 @@ async function run() {
     console.log("  ✓ MCP integrated_power_hub_ingest succeeded.");
 
     // Tool 3: integrated_power_hub_clarify
+    const targetForClarify = broker.hubController.getTodo(ingestedViaMcp.id);
+    targetForClarify.status = "needs_clarification";
+    targetForClarify.clarificationQuestions = [{ id: "q-metrics", question: "Which metrics?" }];
+
     const mcpClarify = await processMcpRequest(broker, {
       jsonrpc: "2.0",
       id: 103,
@@ -243,14 +247,17 @@ async function run() {
         name: "integrated_power_hub_clarify",
         arguments: {
           id: ingestedViaMcp.id,
-          answers: [{ question: "Which metrics?", answer: "VRAM and Heap RSS" }],
+          answers: [{ id: "q-metrics", answer: "VRAM and Heap RSS" }],
           learnedPreference: "Always track RSS and VRAM together",
         },
       },
     });
     const clarifiedViaMcp = mcpClarify.result.structuredContent;
     assert.strictEqual(clarifiedViaMcp.id, ingestedViaMcp.id);
-    assert.strictEqual(clarifiedViaMcp.status, "ready");
+    assert.strictEqual(clarifiedViaMcp.status, "analysis_pending");
+    assert.strictEqual(clarifiedViaMcp.clarificationAnswers.length, 1);
+    assert.strictEqual(clarifiedViaMcp.clarificationAnswers[0].answer, "VRAM and Heap RSS");
+    broker.hubController.markTodoReady(clarifiedViaMcp.id);
     console.log("  ✓ MCP integrated_power_hub_clarify succeeded.");
 
     // Tool 4: integrated_power_hub_dispatch
@@ -460,10 +467,20 @@ async function run() {
     const item3 = syncedTodos.find((t) => t.blockId === "tsk-c003");
     const item4 = syncedTodos.find((t) => t.blockId === "tsk-d004");
 
-    assert.ok(item1 && item1.status === "ready", "Checkbox [ ] with detailed spec maps to ready");
-    assert.ok(item2 && item2.status === "needs_clarification", "Checkbox [?] maps to needs_clarification");
+    assert.ok(item1 && item1.status === "analysis_pending", "New checkbox [ ] from Markdown enters analysis_pending for triage");
+    assert.ok(item2 && item2.status === "analysis_pending", "New checkbox [?] from Markdown enters analysis_pending for triage");
     assert.ok(item3 && item3.status === "in_progress", "Checkbox [/] maps to in_progress");
     assert.ok(item4 && item4.status === "done", "Checkbox [x] maps to done");
+
+    // Existing todo bidirectional checkbox transitions ([?] -> needs_clarification, [ ] -> ready)
+    broker.hubController.markTodoReady(item1.id);
+    const mdNeedsClarify = fs.readFileSync(testTodoMdPath, "utf8").replace("- [ ] Clean up", "- [?] Clean up").replace("- [?] Clean up", "- [?] Clean up");
+    fs.writeFileSync(testTodoMdPath, mdNeedsClarify.replace(/-\s*\[\?\]\s*Clean up/, "- [?] Clean up"), "utf8");
+    await broker.hubController.syncTodos();
+    assert.strictEqual(broker.hubController.getTodo(item1.id)?.status, "needs_clarification", "Existing checkbox [?] maps to needs_clarification");
+    fs.writeFileSync(testTodoMdPath, fs.readFileSync(testTodoMdPath, "utf8").replace("- [?] Clean up", "- [ ] Clean up"), "utf8");
+    await broker.hubController.syncTodos();
+    assert.strictEqual(broker.hubController.getTodo(item1.id)?.status, "ready", "Existing checkbox [ ] maps to ready");
 
     // Ingest a new todo through controller and verify it is appended to Todo.md with block ID
     const newIngested = await broker.hubController.ingestTodo({
@@ -475,7 +492,196 @@ async function run() {
     assert.ok(updatedMd.includes(`^${newIngested.blockId}`), "Markdown must contain ^tsk-xxxx block ID");
     console.log("  ✓ Markdown sync verified: Checklist symbols and block IDs preserved bidirectionally.");
 
-    console.log("\n=== ALL 10 TEST SUITES PASSED SUCCESSFULLY (100%) ===");
+    // -----------------------------------------------------------------------
+    // Test 11: Pure evaluateTodoSchedule rules (5h/weekly reset, privacy, approval, backoff)
+    // -----------------------------------------------------------------------
+    console.log("\n[Test 11] Testing pure evaluateTodoSchedule rules...");
+    const sharedHub = require("../out/broker/shared-hub.js");
+    const nowMs = Date.now();
+    const availAll = new Set(["openai.codex.app", "google.antigravity.ide", "local.openai-compatible"]);
+    const baseTodo = {
+      id: "todo-eval-1",
+      blockId: "tsk-eval1",
+      title: "Scheduled refactor",
+      rawText: "Scheduled refactor",
+      status: "ready",
+      domain: "core",
+      privacyTier: "private_cloud",
+      category: "coding",
+      urgencyScore: 0.5,
+      clarificationQuestions: [],
+      clarificationAnswers: [],
+      contextNotes: [],
+      allowManualCredit: false,
+      schedulePolicy: "next_5h_reset",
+      preferredProvider: "openai.codex.app",
+      autoExecuteApproved: true,
+      scheduledBaselineResetAt: new Date(nowMs + 30 * 60_000).toISOString(),
+      originChannel: "dashboard",
+      createdAt: new Date(nowMs - 10_000).toISOString(),
+      updatedAt: new Date(nowMs - 10_000).toISOString(),
+    };
+    const waitDecision = sharedHub.evaluateTodoSchedule(
+      baseTodo,
+      { codexPercentage: 5, codexResetTime: baseTodo.scheduledBaselineResetAt, lastSync: new Date(nowMs).toISOString() },
+      { nowMs, availableProviders: availAll, busyProviders: new Set(), autoDispatchEnabled: true }
+    );
+    assert.strictEqual(waitDecision.shouldDispatch, false, "must wait before baseline 5h resetTime");
+
+    const postResetMs = nowMs + 31 * 60_000;
+    const fireDecision = sharedHub.evaluateTodoSchedule(
+      baseTodo,
+      { codexPercentage: 100, codexResetTime: new Date(postResetMs + 5 * 3600_000).toISOString(), lastSync: new Date(postResetMs).toISOString() },
+      { nowMs: postResetMs, availableProviders: availAll, busyProviders: new Set(), autoDispatchEnabled: true }
+    );
+    assert.strictEqual(fireDecision.shouldDispatch, true, "must dispatch after 5h resetTime with fresh >=80% quota");
+    assert.strictEqual(fireDecision.resolvedProvider, "openai.codex.app");
+
+    const unapprovedDecision = sharedHub.evaluateTodoSchedule(
+      { ...baseTodo, schedulePolicy: "immediate", autoExecuteApproved: false },
+      { codexPercentage: 100, lastSync: new Date(nowMs).toISOString() },
+      { nowMs, availableProviders: availAll, busyProviders: new Set(), autoDispatchEnabled: true }
+    );
+    assert.strictEqual(unapprovedDecision.shouldDispatch, false, "unapproved cloud todo must not auto-dispatch");
+
+    const localPrivacyDecision = sharedHub.evaluateTodoSchedule(
+      { ...baseTodo, privacyTier: "strictly_local", schedulePolicy: "next_weekly_reset", preferredProvider: "openai.codex.app" },
+      { codexPercentage: 100, lastSync: new Date(nowMs).toISOString() },
+      { nowMs, availableProviders: availAll, busyProviders: new Set(), autoDispatchEnabled: true }
+    );
+    assert.strictEqual(localPrivacyDecision.shouldDispatch, true);
+    assert.strictEqual(localPrivacyDecision.resolvedProvider, "local.openai-compatible", "strictly_local must isolate to local LLM");
+
+    const busyDecision = sharedHub.evaluateTodoSchedule(
+      { ...baseTodo, schedulePolicy: "immediate" },
+      { codexPercentage: 100, lastSync: new Date(nowMs).toISOString() },
+      { nowMs, availableProviders: availAll, busyProviders: new Set(["openai.codex.app"]), autoDispatchEnabled: true }
+    );
+    assert.strictEqual(busyDecision.shouldDispatch, false, "busy provider must serialize concurrent scheduled todos");
+    console.log("  ✓ Pure evaluateTodoSchedule rules verified.");
+
+    // -----------------------------------------------------------------------
+    // Test 12 & 13: Live schedulerTimer auto-dispatch on 5h reset + markReady + failure backoff
+    // -----------------------------------------------------------------------
+    console.log("\n[Test 12] Testing live schedulerTimer 5h-reset auto-dispatch & markReady...");
+    const schedStateDir = path.join(tempDir, "sched-state");
+    fs.mkdirSync(schedStateDir, { recursive: true });
+    const schedLedger = new EncryptedEventLedger(path.join(tempDir, "sched-ledger.db"), ledgerKey);
+    const schedExecCalls = [];
+    let shouldFailNext = false;
+    const schedBroker = new IntegratedPowerBroker(schedLedger, [
+      {
+        provider: "openai.codex.app",
+        async discover() {
+          return { provider: "openai.codex.app", available: true, mode: "app-server", capabilities: ["executor", "code-write"] };
+        },
+        async submit(_task, prompt) {
+          if (shouldFailNext) throw new Error("Simulated codex failure");
+          schedExecCalls.push(prompt);
+          return { provider: "openai.codex.app", text: "Codex completed scheduled todo cleanly." };
+        },
+        async cancel() {},
+      },
+      {
+        provider: "local.openai-compatible",
+        async discover() {
+          return { provider: "local.openai-compatible", available: false, mode: "local", capabilities: ["executor"] };
+        },
+        async submit() {
+          throw new Error("offline");
+        },
+        async cancel() {},
+      },
+    ]);
+    await schedBroker.initialize();
+
+    let schedQuota = {
+      codexPercentage: 5,
+      codexResetTime: new Date(Date.now() + 60 * 60_000).toISOString(),
+      lastSync: new Date().toISOString(),
+    };
+    const schedServer = await startBrokerServer(schedBroker, 0, {
+      stateRoot: schedStateDir,
+      tokenStatusReader: async () => schedQuota,
+    });
+    const schedBaseUrl = `http://127.0.0.1:${schedServer.port}`;
+    try {
+      const qInit = await fetch(`${schedBaseUrl}/v1/settings/quota`).then((r) => r.json());
+      await fetch(`${schedBaseUrl}/v1/settings/quota`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expectedRevision: qInit.revision,
+          initializeFrom: "desktop",
+          idempotencyKey: "hub-sched-poll",
+          settings: { pollIntervalMs: 1000 },
+        }),
+      });
+
+      const pendingIngest = await fetch(`${schedBaseUrl}/v1/hub/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Run scheduled refactor after 5h quota reset",
+          schedulePolicy: "next_5h_reset",
+          preferredProvider: "openai.codex.app",
+          autoExecuteApproved: true,
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(pendingIngest.todo.status, "analysis_pending");
+
+      const readyRes = await fetch(`${schedBaseUrl}/v1/hub/todos/${encodeURIComponent(pendingIngest.todo.id)}/ready`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }).then((r) => r.json());
+      assert.strictEqual(readyRes.todo.status, "ready", "markTodoReady must transition analysis_pending to ready");
+
+      // Re-arm baseline reset to slightly in the past + fresh 100% quota
+      const pastResetIso = new Date(Date.now() - 30_000).toISOString();
+      const targetTodo = schedBroker.hubController.getTodo(pendingIngest.todo.id);
+      targetTodo.scheduledBaselineResetAt = pastResetIso;
+      schedQuota = {
+        codexPercentage: 100,
+        codexResetTime: new Date(Date.now() + 5 * 3600_000).toISOString(),
+        lastSync: new Date().toISOString(),
+      };
+
+      const deadline = Date.now() + 5000;
+      while (schedExecCalls.length < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      assert.strictEqual(schedExecCalls.length, 1, "schedulerTimer must auto-dispatch todo after 5h reset");
+      const doneTodo = schedBroker.hubController.getTodo(pendingIngest.todo.id);
+      assert.strictEqual(doneTodo.status, "done", "auto-dispatched todo must transition to done");
+      assert.ok(doneTodo.executionSummary.includes("Codex completed scheduled todo cleanly"), "executionSummary must be recorded");
+
+      // Failure backoff check
+      shouldFailNext = true;
+      const failIngest = await fetch(`${schedBaseUrl}/v1/hub/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Failing scheduled todo check",
+          schedulePolicy: "immediate",
+          preferredProvider: "openai.codex.app",
+          autoExecuteApproved: true,
+          skipAnalysis: true,
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(failIngest.todo.status, "ready");
+      await new Promise((r) => setTimeout(r, 1400));
+      const afterFail = schedBroker.hubController.getTodo(failIngest.todo.id);
+      assert.strictEqual(afterFail.status, "ready", "failed dispatch must revert todo to ready");
+      assert.ok((afterFail.dispatchAttempts ?? 0) >= 1, "dispatchAttempts must increment on failure");
+      assert.ok(afterFail.lastDispatchError.includes("Simulated codex failure"), "lastDispatchError must record error");
+      console.log("  ✓ Live schedulerTimer 5h-reset auto-dispatch, markReady, & failure backoff verified.");
+    } finally {
+      await schedServer.close();
+    }
+
+    console.log("\n=== ALL 13 TEST SUITES PASSED SUCCESSFULLY (100%) ===");
   } finally {
     for (const [key, val] of Object.entries(origEnv)) {
       if (val === undefined) {

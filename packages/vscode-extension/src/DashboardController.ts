@@ -1266,7 +1266,14 @@ export class DashboardController implements vscode.Disposable {
         lastSync: measuredIso,
         updatedAt: new Date().toISOString(),
       };
-      fs.writeFileSync(cachePath, JSON.stringify(payload, null, 2), "utf8");
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+        fs.renameSync(tmpPath, cachePath);
+      } catch (err) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw err;
+      }
     } catch {
       // Non-blocking telemetry cache write
     }

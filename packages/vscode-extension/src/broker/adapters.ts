@@ -217,19 +217,42 @@ export class AgyCliAdapter implements AgentAdapter {
 
   public async discover(): Promise<AgentCapability> {
     const executable = this.findAgyExecutable();
-    // In Antigravity IDE or if an executable exists, Antigravity delegation is always available
+    const isAgyCli = Boolean(executable && path.basename(executable).toLowerCase().startsWith("agy"));
     const isIdeHost = Boolean(process.env.ANTIGRAVITY_APP_DIR || process.env.VSCODE_PID || executable);
-    const available = Boolean(executable || isIdeHost);
+    if (isAgyCli && executable) {
+      return {
+        provider: this.provider,
+        label: "Antigravity IDE / Agy",
+        available: true,
+        stateKind: "available",
+        stateLabel: "사용가능",
+        mode: "cli",
+        capabilities: ["leader", "executor", "local-mcp", "code-write", "streaming", "cancel"],
+        endpoint: executable,
+      };
+    }
+    if (isIdeHost) {
+      return {
+        provider: this.provider,
+        label: "Antigravity IDE / Agy",
+        available: false,
+        stateKind: "ide_only",
+        stateLabel: "IDE 전용 (CLI 미설치)",
+        mode: "gui",
+        capabilities: ["leader", "executor", "local-mcp", "code-write", "streaming", "cancel"],
+        endpoint: executable,
+        reason: "현재 환경에는 Antigravity IDE만 감지되었습니다. Headless CLI 직접 위임을 사용하려면 agy CLI 설치 및 로그인이 필요합니다.",
+      };
+    }
     return {
       provider: this.provider,
       label: "Antigravity IDE / Agy",
-      available,
-      stateKind: available ? "available" : "not_installed",
-      stateLabel: available ? (executable ? "사용가능" : "IDE 세션") : "설치X",
-      mode: executable ? "cli" : "gui",
+      available: false,
+      stateKind: "not_installed",
+      stateLabel: "설치X",
+      mode: "gui",
       capabilities: ["leader", "executor", "local-mcp", "code-write", "streaming", "cancel"],
-      endpoint: executable,
-      reason: available ? undefined : "agy CLI 또는 Antigravity IDE가 감지되지 않았습니다.",
+      reason: "agy CLI 또는 Antigravity IDE가 감지되지 않았습니다.",
     };
   }
 
@@ -250,6 +273,9 @@ export class AgyCliAdapter implements AgentAdapter {
           prompt,
           "--mode",
           "accept-edits",
+          "--disable-slash-commands",
+          "--print-timeout",
+          "240s",
         ];
         if (task.workspacePath) args.push("--add-dir", task.workspacePath);
         if (task.linkedConversationId) args.push("--conversation", task.linkedConversationId);
@@ -260,17 +286,28 @@ export class AgyCliAdapter implements AgentAdapter {
           signal: controller.signal,
           shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(executable),
         });
-        return { provider: this.provider, text: String(result.stdout).trim() };
+        const stdoutText = String(result.stdout || "").trim();
+        const stderrText = String(result.stderr || "").trim();
+        if (/Authentication required|authentication timed out|authentication failed/i.test(`${stdoutText}\n${stderrText}`)) {
+          throw new Error("Antigravity CLI(agy) 로그인이 필요합니다. 터미널에서 'agy' 로그인을 먼저 완료하세요.");
+        }
+        return { provider: this.provider, text: stdoutText };
+      } catch (err: any) {
+        const stdoutPartial = typeof err?.stdout === "string" ? err.stdout.trim() : "";
+        if (err && typeof err === "object" && stdoutPartial && !err.partialText) {
+          err.partialText = stdoutPartial;
+        }
+        const combined = `${err?.message || ""}\n${err?.stdout || ""}\n${err?.stderr || ""}`;
+        if (/Authentication required|authentication timed out|authentication failed/i.test(combined)) {
+          throw new Error("Antigravity CLI(agy) 로그인이 필요합니다. 터미널에서 'agy' 로그인을 먼저 완료하세요.");
+        }
+        throw err;
       } finally {
         this.running.delete(task.id);
       }
     }
 
-    // Fallback: IDE terminal session bridge (dispatched via active/created terminal in DashboardController)
-    return {
-      provider: this.provider,
-      text: `[Antigravity IDE] Task "${task.title || task.id}" successfully dispatched to active Antigravity session.`,
-    };
+    throw new Error("Antigravity headless 실행에는 agy CLI가 필요합니다. 현재 환경에는 IDE 실행기만 감지되어 직접 위임할 수 없습니다.");
   }
 
   public async cancel(taskId: string): Promise<void> {

@@ -185,6 +185,9 @@ export class IntegratedPowerBroker {
       }
       return resolved;
     });
+    const resumeWorktree = input.resumeIsolatedWorkspace && fs.existsSync(input.resumeIsolatedWorkspace.root)
+      ? input.resumeIsolatedWorkspace
+      : undefined;
     const task: TaskEnvelope = {
       id: createTaskId(),
       title: input.title.trim(),
@@ -193,7 +196,12 @@ export class IntegratedPowerBroker {
       recommendedProvider: input.recommendedProvider,
       rawInput: input.rawInput,
       originProvider: input.originProvider,
-      workspacePath,
+      workspacePath: resumeWorktree ? resumeWorktree.root : workspacePath,
+      ...(resumeWorktree ? {
+        baseWorkspacePath: resumeWorktree.basePath,
+        isolatedWorkspacePath: resumeWorktree.root,
+        isolatedWorkspaces: [{ provider: input.originProvider, root: resumeWorktree.root, branch: resumeWorktree.branch }],
+      } : {}),
       contextFiles,
       linkedConversationId: input.linkedConversationId,
       linkedProvider: input.linkedProvider,
@@ -433,6 +441,14 @@ export class IntegratedPowerBroker {
         });
         this.writeAiOpsLifecycle(task, "failed", remaining === 0 ? failedEvent.id : undefined, failedEvent.createdAt);
       });
+      if (error && typeof error === "object") {
+        const errObj = error as Record<string, unknown>;
+        if (task.isolatedWorkspacePath && !errObj.isolatedWorkspacePath) {
+          errObj.isolatedWorkspacePath = task.isolatedWorkspacePath;
+          errObj.isolatedWorkspaceBranch = task.isolatedWorkspaces?.[task.isolatedWorkspaces.length - 1]?.branch;
+          errObj.baseWorkspacePath = task.baseWorkspacePath;
+        }
+      }
       throw error;
     }
     return event;
@@ -480,14 +496,20 @@ export class IntegratedPowerBroker {
     task.delegationDepth = Math.max(task.delegationDepth, requestedDepth);
     if (!task.participants.includes(input.provider)) task.participants.push(input.provider);
     if (capability.capabilities.includes("code-write") && task.workspacePath) {
-      const baseWorkspacePath = task.baseWorkspacePath ?? task.workspacePath;
-      const workRoot = process.env.INTEGRATED_POWER_WORKTREE_ROOT ?? path.join(baseWorkspacePath, ".integrated-power", "worktrees");
-      const workspaces = task.isolatedWorkspaces ?? (task.isolatedWorkspaces = []);
-      const isolated = await createIsolatedWorkspace(baseWorkspacePath, `${task.id}-${input.provider}-${workspaces.length + 1}`, workRoot);
-      task.baseWorkspacePath = baseWorkspacePath;
-      task.isolatedWorkspacePath = isolated.root;
-      task.workspacePath = isolated.root;
-      workspaces.push({ provider: input.provider, root: isolated.root, branch: isolated.branch });
+      const existingProviderWs = task.isolatedWorkspaces?.find((w) => w.provider === input.provider);
+      if (existingProviderWs && fs.existsSync(existingProviderWs.root)) {
+        task.isolatedWorkspacePath = existingProviderWs.root;
+        task.workspacePath = existingProviderWs.root;
+      } else {
+        const baseWorkspacePath = task.baseWorkspacePath ?? task.workspacePath;
+        const workRoot = process.env.INTEGRATED_POWER_WORKTREE_ROOT ?? path.join(baseWorkspacePath, ".integrated-power", "worktrees");
+        const workspaces = task.isolatedWorkspaces ?? (task.isolatedWorkspaces = []);
+        const isolated = await createIsolatedWorkspace(baseWorkspacePath, `${task.id}-${input.provider}-${workspaces.length + 1}`, workRoot);
+        task.baseWorkspacePath = baseWorkspacePath;
+        task.isolatedWorkspacePath = isolated.root;
+        task.workspacePath = isolated.root;
+        workspaces.push({ provider: input.provider, root: isolated.root, branch: isolated.branch });
+      }
     }
     task.updatedAt = new Date().toISOString();
     if (routingDecision) task.automaticRoutingDecision = routingDecision;

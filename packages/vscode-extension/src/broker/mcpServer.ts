@@ -140,10 +140,18 @@ async function callTool(broker: IntegratedPowerBroker, name: string, args: Recor
     }
     case "integrated_power_hub_ingest": {
       const hubController = resolveHubController(broker);
+      const needsResetBaseline = args.schedulePolicy === "next_5h_reset" || args.schedulePolicy === "next_weekly_reset";
+      const tokenSnapshot = needsResetBaseline ? await tokenStatusReader().catch(() => undefined) : undefined;
       return await hubController.ingestTodo({
         text: String(args.text ?? ""),
         categoryOverride: args.categoryOverride ? String(args.categoryOverride) : undefined,
         allowManualCredit: Boolean(args.allowManualCredit),
+        schedulePolicy: args.schedulePolicy,
+        preferredProvider: args.preferredProvider,
+        autoExecuteApproved: args.autoExecuteApproved !== undefined ? Boolean(args.autoExecuteApproved) : undefined,
+        skipAnalysis: args.skipAnalysis !== undefined ? Boolean(args.skipAnalysis) : undefined,
+        workspacePath: args.workspacePath ? String(args.workspacePath) : undefined,
+        tokenSnapshot,
       });
     }
     case "integrated_power_hub_clarify": {
@@ -160,6 +168,8 @@ async function callTool(broker: IntegratedPowerBroker, name: string, args: Recor
       return await hubController.dispatchTodo(String(args.id), {
         preferredProvider: args.preferredProvider,
         executeNow: Boolean(args.executeNow),
+        asyncExecution: Boolean(args.asyncExecution),
+        approveExternalExecution: Boolean(args.approveExternalExecution),
         tokenSnapshot,
       });
     }

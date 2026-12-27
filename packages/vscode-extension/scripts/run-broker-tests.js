@@ -205,6 +205,32 @@ async function main() {
         async getStatus() { return { localComputeStatus: { endpointHealth: "idle", loadedModels: [], gpus: [] }, errors: [] }; },
       } });
       assert.strictEqual(idleResult.localComputeStatus.status, "online", "a responsive idle local endpoint is connected, not offline");
+
+      // When force=true and no IDE force-refresh handler is registered (standalone mode),
+      // a fresh token_status.json must be bypassed so force=1 actually runs the collector.
+      const freshFile = path.join(staleRoot, "fresh-force-bypass.json");
+      fs.writeFileSync(freshFile, JSON.stringify({
+        lastSync: measuredAt,
+        updatedAt: measuredAt,
+        writer: "broker-headless",
+        codexPercentage: 99,
+        quotaPools: [{ id: "codex.5h", provider: "codex", remainingPercentage: 99, measuredAt }],
+      }));
+      let forcedCalls = 0;
+      const forcedBypass = await scanLiveTokenStatus({
+        force: true,
+        tokenStatusPath: freshFile,
+        now: () => new Date(measuredAt),
+        tokenManager: {
+          async getStatus(_uri, options) {
+            forcedCalls++;
+            assert.deepStrictEqual(options, { refreshQuota: true, forceRefresh: true });
+            return { codexPercentage: 42, quotaPools: [{ id: "codex.5h", provider: "codex", remainingPercentage: 42, measuredAt }], errors: [] };
+          },
+        },
+      });
+      assert.strictEqual(forcedCalls, 1, "force=true without IDE handler must bypass fresh token_status.json");
+      assert.strictEqual(forcedBypass.codexPercentage, 42);
     } finally {
       fs.rmSync(staleRoot, { recursive: true, force: true });
     }
@@ -771,9 +797,11 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
       };
     };
     let dispatchedCalls = [];
+    let restartHookCalls = 0;
     const httpServer = await startBrokerServer(broker, 0, {
       stateRoot: telemetryRoot,
       autoSchedule: false,
+      onRestartRequested: () => { restartHookCalls += 1; },
       tokenStatusReader: readFakeQuota,
       prewarmDispatcher: async (target, model, root, account) => {
         dispatchCount++;
@@ -785,7 +813,15 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
       const health = await fetch(`http://127.0.0.1:${httpServer.port}/health`).then((response) => response.json());
       assert.strictEqual(health.ok, true);
       assert.strictEqual(health.schemaVersion, 2);
+      assert.strictEqual(health.restartSupported, true);
+      assert.strictEqual(typeof health.pid, "number");
       assert.ok(health.capabilities.includes("runs.read"));
+      const restartRes = await fetch(`http://127.0.0.1:${httpServer.port}/v1/broker/restart`, { method: "POST" });
+      assert.strictEqual(restartRes.status, 202);
+      const restartBody = await restartRes.json();
+      assert.strictEqual(restartBody.restarting, true);
+      await new Promise((r) => setTimeout(r, 220));
+      assert.strictEqual(restartHookCalls, 1, "POST /v1/broker/restart must invoke onRestartRequested hook");
       const quotaSettingsUrl = `http://127.0.0.1:${httpServer.port}/v1/settings/quota`;
       const initialSettings = await fetch(quotaSettingsUrl).then((response) => response.json());
       assert.strictEqual(initialSettings.initialized, false);
@@ -1085,6 +1121,86 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
         const afterB = await fetch(`${schedulerBase}/v1/settings/quota`).then((r) => r.json());
         assert.strictEqual(afterB.settings.accountPrewarmModes["user-b@example.com"].antigravity, "click", "account-scoped Once must reset only that account to click");
         assert.strictEqual(afterB.settings.prewarmModes.antigravity, "always", "account-scoped Once reset must preserve IDE prewarmModes");
+
+        // Weekly prewarm settings must be preserved across partial saves and reset independently of 5h modes
+        const rev3 = await fetch(`${schedulerBase}/v1/settings/quota`).then((r) => r.json());
+        const setWeekly = await fetch(`${schedulerBase}/v1/settings/quota`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            expectedRevision: rev3.revision,
+            idempotencyKey: "multi-acc-weekly-once",
+            settings: {
+              weeklyPrewarmModes: { antigravity: "click", opus: "click", codex: "click" },
+              accountWeeklyPrewarmModes: { "user-b@example.com": { antigravity: "once" } },
+            },
+          }),
+        });
+        assert.strictEqual(setWeekly.status, 200);
+        const rev4 = await fetch(`${schedulerBase}/v1/settings/quota`).then((r) => r.json());
+        const partialIdeSave = await fetch(`${schedulerBase}/v1/settings/quota`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            expectedRevision: rev4.revision,
+            idempotencyKey: "multi-acc-partial-save",
+            settings: { pollIntervalMs: 500, prewarmModes: { antigravity: "always", opus: "click", codex: "click" } },
+          }),
+        });
+        assert.strictEqual(partialIdeSave.status, 200);
+        const afterPartial = await partialIdeSave.json();
+        assert.strictEqual(afterPartial.settings.accountWeeklyPrewarmModes?.["user-b@example.com"]?.antigravity, "once", "partial save omitting weekly fields must preserve accountWeeklyPrewarmModes");
+        const weeklyQuotaRoot = path.join(temp, "scheduler-weekly-only");
+        const weeklyBroker = new IntegratedPowerBroker(new EncryptedEventLedger(path.join(weeklyQuotaRoot, "broker", "events.enc.jsonl"), Buffer.alloc(32, 9)), []);
+        await weeklyBroker.initialize();
+        const weeklyDispatches = [];
+        const weeklyServer = await startBrokerServer(weeklyBroker, 0, {
+          stateRoot: weeklyQuotaRoot,
+          tokenStatusReader: async () => ({
+            lastSync: new Date().toISOString(),
+            antigravityPercentage: 50,
+            antigravityWeeklyPercentage: 100,
+            antigravityWeeklyResetTime: new Date(Date.now() - 1000).toISOString(),
+            accounts: {
+              "weekly@example.com": {
+                isIdeActive: true,
+                antigravityPercentage: 50,
+                antigravityWeeklyPercentage: 100,
+                antigravityWeeklyResetTime: new Date(Date.now() - 1000).toISOString(),
+              },
+            },
+          }),
+          prewarmDispatcher: async (target, _model, _root, account) => {
+            weeklyDispatches.push({ target, account });
+            return { spawned: true };
+          },
+        });
+        try {
+          const wBase = `http://127.0.0.1:${weeklyServer.port}`;
+          const wInit = await fetch(`${wBase}/v1/settings/quota`).then((r) => r.json());
+          await fetch(`${wBase}/v1/settings/quota`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              expectedRevision: wInit.revision,
+              initializeFrom: "desktop",
+              idempotencyKey: "weekly-once-seed",
+              settings: {
+                pollIntervalMs: 500,
+                prewarmModes: { antigravity: "always", opus: "click", codex: "click" },
+                weeklyPrewarmModes: { antigravity: "once", opus: "click", codex: "click" },
+              },
+            }),
+          });
+          const wDeadline = Date.now() + 3500;
+          while (weeklyDispatches.length < 1 && Date.now() < wDeadline) await new Promise((r) => setTimeout(r, 25));
+          assert.ok(weeklyDispatches.some((d) => d.target === "antigravity" && d.account === "weekly@example.com"), "weeklyPrewarmModes=once must dispatch weekly prewarm");
+          const wAfter = await fetch(`${wBase}/v1/settings/quota`).then((r) => r.json());
+          assert.strictEqual(wAfter.settings.weeklyPrewarmModes.antigravity, "click", "weekly Once dispatch must reset weeklyPrewarmModes to click");
+          assert.strictEqual(wAfter.settings.prewarmModes.antigravity, "always", "weekly Once reset must preserve 5h prewarmModes");
+        } finally {
+          await weeklyServer.close();
+        }
       } finally {
         await schedulerServer.close();
       }

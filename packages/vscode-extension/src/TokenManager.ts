@@ -195,6 +195,12 @@ export class TokenManager {
   private hasShownAgyAuthPrompt = false;
   private lastGpuMetrics?: GpuStatus[];
   private lastCodexLiveRefreshAt = 0;
+  private lastGoodAntigravity?: {
+    fetchedAt: number;
+    authFingerprint?: string;
+    quota: Partial<QuotaData>;
+    pools: QuotaPoolStatus[];
+  };
   private readonly circuitBreakers = new Map<string, { failures: number; cooldownUntil: number }>();
 
   public constructor(host?: TokenManagerHost, resourceRoot = path.join(__dirname, "..")) {
@@ -656,11 +662,7 @@ export class TokenManager {
     }
 
     if (this.fetchPromise) {
-      if (forceRefresh) {
-        this.fetchPromise = this.fetchQuotaData(forceRefresh, workspaceStateRoot);
-      } else {
-        activity.push("Waiting for in-flight quota telemetry request.");
-      }
+      activity.push("Waiting for in-flight quota telemetry request.");
     } else {
       this.fetchPromise = this.fetchQuotaData(forceRefresh, workspaceStateRoot);
     }
@@ -669,15 +671,38 @@ export class TokenManager {
     try {
       const fetched = await currentFetch;
       const data = this.withFallbackQuota(fetched, fallback);
-      this.quotaCache = { lastFetchTime: Date.now(), data, authFingerprint: this.currentAuthFingerprint() };
+      const hasMeasurableData =
+        Boolean(data.quotaPools?.some((p) => p.provider !== "local" && typeof p.remainingPercentage === "number")) ||
+        data.antigravityPercentage !== undefined ||
+        data.codexPercentage !== undefined ||
+        data.opusPercentage !== undefined ||
+        data.argonPercentage !== undefined ||
+        data.localComputeStatus !== undefined;
+      if (hasMeasurableData || !this.quotaCache) {
+        this.quotaCache = { lastFetchTime: Date.now(), data, authFingerprint: this.currentAuthFingerprint() };
+      }
       activity.push(`Parsed real-time quota at ${new Date().toLocaleTimeString()}`);
       return data;
     } catch (error) {
+      const errMsg = `Quota telemetry: ${this.errorMessage(error)}`;
+      const fp = this.currentAuthFingerprint();
+      if (
+        this.quotaCache &&
+        Date.now() - this.quotaCache.lastFetchTime <= 5 * 60_000 &&
+        (fp === undefined || this.quotaCache.authFingerprint === fp)
+      ) {
+        return {
+          ...this.quotaCache.data,
+          errors: [...(this.quotaCache.data.errors ?? []), errMsg],
+        };
+      }
       const data = {
         ...fallback,
-        errors: [`Quota telemetry: ${this.errorMessage(error)}`],
+        errors: [errMsg],
       };
-      this.quotaCache = { lastFetchTime: Date.now(), data, authFingerprint: this.currentAuthFingerprint() };
+      if (!this.quotaCache) {
+        this.quotaCache = { lastFetchTime: Date.now(), data, authFingerprint: fp };
+      }
       return data;
     } finally {
       if (this.fetchPromise === currentFetch) {
@@ -820,7 +845,19 @@ export class TokenManager {
 
       // 2. Antigravity
       (async () => {
+        const restoreLastGoodAntigravity = (): boolean => {
+          const saved = this.lastGoodAntigravity;
+          if (!saved) return false;
+          if (Date.now() - saved.fetchedAt > 5 * 60_000) return false;
+          const fp = this.currentAuthFingerprint();
+          if (fp !== undefined && saved.authFingerprint !== fp) return false;
+          Object.assign(data, saved.quota);
+          data.quotaPools!.push(...saved.pools.map((pool) => ({ ...pool })));
+          return true;
+        };
+
         if (this.isCircuitOpen("antigravity") && !forceRefresh) {
+          restoreLastGoodAntigravity();
           data.errors.push("Antigravity: quota source is cooling down after repeated failures.");
           return;
         }
@@ -905,16 +942,47 @@ export class TokenManager {
             source: "provider-api",
             confidence: "reported-quota"
           });
+          const addedPools = data.quotaPools!.slice(poolsBefore);
+          const hasAccounts = Boolean(antigravityQuota.accounts && Object.keys(antigravityQuota.accounts).length > 0);
+          if (addedPools.length > 0 || hasAccounts) {
+            this.lastGoodAntigravity = {
+              fetchedAt: Date.now(),
+              authFingerprint: this.currentAuthFingerprint(),
+              quota: {
+                antigravityPercentage: antigravityQuota.antigravityPercentage,
+                antigravityResetTime: antigravityQuota.antigravityResetTime,
+                antigravityWeeklyPercentage: antigravityQuota.antigravityWeeklyPercentage,
+                antigravityWeeklyResetTime: antigravityQuota.antigravityWeeklyResetTime,
+                argonPercentage: antigravityQuota.argonPercentage,
+                argonResetTime: antigravityQuota.argonResetTime,
+                argonWeeklyPercentage: antigravityQuota.argonWeeklyPercentage,
+                argonWeeklyResetTime: antigravityQuota.argonWeeklyResetTime,
+                opusPercentage: antigravityQuota.opusPercentage,
+                opusResetTime: antigravityQuota.opusResetTime,
+                opusWeeklyPercentage: antigravityQuota.opusWeeklyPercentage,
+                opusWeeklyResetTime: antigravityQuota.opusWeeklyResetTime,
+                activeAccountEmail: antigravityQuota.activeAccountEmail,
+                activeIdeAccountEmail: antigravityQuota.activeIdeAccountEmail,
+                activeAgy2AccountEmail: antigravityQuota.activeAgy2AccountEmail,
+                accounts: antigravityQuota.accounts,
+                gcpProjects: antigravityQuota.gcpProjects,
+              },
+              pools: addedPools.map((pool) => ({ ...pool })),
+            };
+          }
           if (data.quotaPools!.length === poolsBefore) data.errors.push("Antigravity: provider returned no supported Gemini or Claude quota windows.");
         } catch (error) {
           this.recordProviderFailure("antigravity");
           if (error instanceof AgyNotInstalledError) {
+            this.lastGoodAntigravity = undefined;
             this.handleAgyMissing();
             data.errors.push(`Antigravity: CLI is missing.`);
           } else if (error instanceof AgyNotAuthenticatedError) {
+            this.lastGoodAntigravity = undefined;
             this.handleAgyAuthRequired();
             data.errors.push(`Antigravity: Authentication required.`);
           } else {
+            restoreLastGoodAntigravity();
             data.errors.push(`Antigravity: ${this.errorMessage(error)}`);
           }
         }

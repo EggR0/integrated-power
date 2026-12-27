@@ -9,11 +9,26 @@ const LAUNCH_AGENT_LABEL = "com.integratedpower.controlcenter";
 const LAUNCH_AGENT_PATH = (home: string) => path.join(home, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
 const XDG_AUTOSTART_PATH = (home: string) => path.join(home, ".config", "autostart", "integrated-power.desktop");
 
+export type AutoStartTargetKind = "desktop-app" | "broker-node" | "unknown";
+
 export interface AutoStartStatus {
   enabled: boolean;
   targetPath?: string;
+  targetKind?: AutoStartTargetKind;
   platform: string;
   method: "registry" | "launchd" | "xdg" | "startup_folder" | "unsupported";
+}
+
+function classifyAutoStartTarget(targetPath?: string): AutoStartTargetKind {
+  if (!targetPath) return "unknown";
+  const normalized = targetPath.toLowerCase();
+  if (normalized.includes("integrated-power-control-center")) {
+    return "desktop-app";
+  }
+  if (normalized.includes("broker-server.js") || /(?:^|["\\/ ])node(?:\.exe)?(?:[" ]|$)/i.test(normalized)) {
+    return "broker-node";
+  }
+  return "unknown";
 }
 
 /**
@@ -82,7 +97,6 @@ export function resolveAutoStartTarget(): string {
     path.resolve(__dirname, "..", "..", "control-center", "broker-server.js"),
     path.resolve(process.cwd(), "packages", "control-center", "broker-server.js"),
     path.resolve(process.cwd(), "control-center", "broker-server.js"),
-    "D:\\Workspace\\Integrated POWER\\packages\\control-center\\broker-server.js",
   ];
   for (const candidate of brokerCandidates) {
     if (fs.existsSync(candidate)) {
@@ -139,21 +153,23 @@ export async function getAutoStartStatus(): Promise<AutoStartStatus> {
     if (fs.existsSync(plistPath)) {
       const content = fs.readFileSync(plistPath, "utf8");
       const match = content.match(/<string>([^<]+)<\/string>/);
-      return { enabled: true, targetPath: match?.[1], platform: "darwin", method: "launchd" };
+      const targetPath = match?.[1];
+      return { enabled: true, targetPath, targetKind: classifyAutoStartTarget(targetPath), platform: "darwin", method: "launchd" };
     }
-    return { enabled: false, platform: "darwin", method: "launchd" };
+    return { enabled: false, targetKind: "unknown", platform: "darwin", method: "launchd" };
   }
   if (process.platform === "linux") {
     const desktopPath = XDG_AUTOSTART_PATH(os.homedir());
     if (fs.existsSync(desktopPath)) {
       const content = fs.readFileSync(desktopPath, "utf8");
       const match = content.match(/^Exec=(.*)$/m);
-      return { enabled: true, targetPath: match?.[1], platform: "linux", method: "xdg" };
+      const targetPath = match?.[1];
+      return { enabled: true, targetPath, targetKind: classifyAutoStartTarget(targetPath), platform: "linux", method: "xdg" };
     }
-    return { enabled: false, platform: "linux", method: "xdg" };
+    return { enabled: false, targetKind: "unknown", platform: "linux", method: "xdg" };
   }
   if (process.platform !== "win32") {
-    return { enabled: false, platform: process.platform, method: "unsupported" };
+    return { enabled: false, targetKind: "unknown", platform: process.platform, method: "unsupported" };
   }
 
   return new Promise((resolve) => {
@@ -165,6 +181,7 @@ export async function getAutoStartStatus(): Promise<AutoStartStatus> {
         if (error || !stdout) {
           resolve({
             enabled: false,
+            targetKind: "unknown",
             platform: "win32",
             method: "registry",
           });
@@ -176,6 +193,7 @@ export async function getAutoStartStatus(): Promise<AutoStartStatus> {
         resolve({
           enabled: Boolean(targetPath),
           targetPath,
+          targetKind: classifyAutoStartTarget(targetPath),
           platform: "win32",
           method: "registry",
         });
@@ -195,10 +213,10 @@ export async function setAutoStart(enabled: boolean, customTarget?: string): Pro
     if (enabled) {
       fs.mkdirSync(path.dirname(plistPath), { recursive: true });
       fs.writeFileSync(plistPath, darwinPlist(target));
-      return { enabled: true, targetPath: target, platform: "darwin", method: "launchd" };
+      return { enabled: true, targetPath: target, targetKind: classifyAutoStartTarget(target), platform: "darwin", method: "launchd" };
     }
     fs.rmSync(plistPath, { force: true });
-    return { enabled: false, platform: "darwin", method: "launchd" };
+    return { enabled: false, targetKind: "unknown", platform: "darwin", method: "launchd" };
   }
   if (process.platform === "linux") {
     const target = customTarget || resolveAutoStartTarget();
@@ -206,13 +224,13 @@ export async function setAutoStart(enabled: boolean, customTarget?: string): Pro
     if (enabled) {
       fs.mkdirSync(path.dirname(desktopPath), { recursive: true });
       fs.writeFileSync(desktopPath, xdgDesktopEntry(target));
-      return { enabled: true, targetPath: target, platform: "linux", method: "xdg" };
+      return { enabled: true, targetPath: target, targetKind: classifyAutoStartTarget(target), platform: "linux", method: "xdg" };
     }
     fs.rmSync(desktopPath, { force: true });
-    return { enabled: false, platform: "linux", method: "xdg" };
+    return { enabled: false, targetKind: "unknown", platform: "linux", method: "xdg" };
   }
   if (process.platform !== "win32") {
-    return { enabled: false, platform: process.platform, method: "unsupported" };
+    return { enabled: false, targetKind: "unknown", platform: process.platform, method: "unsupported" };
   }
 
   const target = customTarget || resolveAutoStartTarget();
@@ -231,6 +249,7 @@ export async function setAutoStart(enabled: boolean, customTarget?: string): Pro
           resolve({
             enabled: true,
             targetPath: target,
+            targetKind: classifyAutoStartTarget(target),
             platform: "win32",
             method: "registry",
           });
@@ -245,6 +264,7 @@ export async function setAutoStart(enabled: boolean, customTarget?: string): Pro
           // If delete fails (e.g. key does not exist), that is fine, it means it's disabled.
           resolve({
             enabled: false,
+            targetKind: "unknown",
             platform: "win32",
             method: "registry",
           });

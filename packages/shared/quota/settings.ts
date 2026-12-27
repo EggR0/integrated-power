@@ -16,6 +16,17 @@ export interface AccountPrewarmModes {
   opus?: PrewarmMode;
 }
 
+export interface WeeklyPrewarmModes {
+  antigravity: PrewarmMode;
+  opus: PrewarmMode;
+  codex: PrewarmMode;
+}
+
+export interface AccountWeeklyPrewarmModes {
+  antigravity?: PrewarmMode;
+  opus?: PrewarmMode;
+}
+
 export interface QuotaSettings {
   /** Background poll interval in milliseconds. */
   pollIntervalMs: number;
@@ -23,10 +34,14 @@ export interface QuotaSettings {
   notifyOnFull: boolean;
   /** 5-hour quota pre-warm automation mode: click (manual), once (arm once), or always (continuous). */
   prewarmMode: PrewarmMode;
-  /** Per-target extension used by the canonical broker settings API. */
+  /** Per-target extension used by the canonical broker settings API (5-hour window). */
   prewarmModes: { antigravity: PrewarmMode; argon?: PrewarmMode; opus: PrewarmMode; codex: PrewarmMode };
-  /** Per-account Antigravity pre-warm overrides configured from IPCC (keyed by lowercase email). */
+  /** Per-account Antigravity 5-hour pre-warm overrides configured from IPCC (keyed by lowercase email). */
   accountPrewarmModes?: Record<string, AccountPrewarmModes>;
+  /** Per-target weekly pre-warm automation mode (168-hour window). */
+  weeklyPrewarmModes?: WeeklyPrewarmModes;
+  /** Per-account Antigravity weekly pre-warm overrides configured from IPCC (keyed by lowercase email). */
+  accountWeeklyPrewarmModes?: Record<string, AccountWeeklyPrewarmModes>;
   /** Existing per-target/per-window notification switches, keyed without the `notifications.` prefix. */
   notifications: Record<string, boolean>;
 }
@@ -52,6 +67,8 @@ export const QUOTA_SETTINGS_DEFAULTS: Readonly<QuotaSettings> = Object.freeze({
   prewarmMode: "click",
   prewarmModes: Object.freeze({ antigravity: "click", argon: "click", opus: "click", codex: "click" }),
   accountPrewarmModes: Object.freeze({}),
+  weeklyPrewarmModes: Object.freeze({ antigravity: "click", opus: "click", codex: "click" }),
+  accountWeeklyPrewarmModes: Object.freeze({}),
   notifications: QUOTA_NOTIFICATION_DEFAULTS,
 });
 
@@ -84,6 +101,27 @@ export function normalizeAccountPrewarmModes(raw: unknown): Record<string, Accou
 }
 
 /**
+ * Normalizes per-account weekly pre-warm overrides into lowercase-email keyed objects,
+ * keeping only valid recognized target keys (`antigravity`, `opus`) and omitting empty entries.
+ */
+export function normalizeAccountWeeklyPrewarmModes(raw: unknown): Record<string, AccountWeeklyPrewarmModes> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, AccountWeeklyPrewarmModes> = {};
+  for (const [rawEmail, rawModes] of Object.entries(raw as Record<string, unknown>)) {
+    const email = rawEmail.trim().toLowerCase();
+    if (!email || !rawModes || typeof rawModes !== "object" || Array.isArray(rawModes)) continue;
+    const modeObj = rawModes as Record<string, unknown>;
+    const normalized: AccountWeeklyPrewarmModes = {};
+    if (modeObj.antigravity !== undefined) normalized.antigravity = normalizePrewarmMode(modeObj.antigravity);
+    if (modeObj.opus !== undefined) normalized.opus = normalizePrewarmMode(modeObj.opus);
+    if (Object.keys(normalized).length > 0) {
+      result[email] = { ...(result[email] || {}), ...normalized };
+    }
+  }
+  return result;
+}
+
+/**
  * Merge a partial, possibly-untrusted settings object (from localStorage or
  * a remote payload) over the defaults, coercing each field to its type.
  */
@@ -92,6 +130,8 @@ export function mergeQuotaSettings(partial: Partial<QuotaSettings> | null | unde
   const legacyMode = normalizePrewarmMode((source as Record<string, unknown>).prewarmMode);
   const sourceModes = (source as Record<string, unknown>).prewarmModes;
   const modes = sourceModes && typeof sourceModes === "object" ? sourceModes as Record<string, unknown> : {};
+  const sourceWeeklyModes = (source as Record<string, unknown>).weeklyPrewarmModes;
+  const weeklyModes = sourceWeeklyModes && typeof sourceWeeklyModes === "object" ? sourceWeeklyModes as Record<string, unknown> : {};
   const sourceNotifications = (source as Record<string, unknown>).notifications;
   const notifications = sourceNotifications && typeof sourceNotifications === "object" ? sourceNotifications as Record<string, unknown> : {};
   const prewarmModes = {
@@ -100,12 +140,19 @@ export function mergeQuotaSettings(partial: Partial<QuotaSettings> | null | unde
     opus: normalizePrewarmMode(modes.opus ?? legacyMode),
     codex: normalizePrewarmMode(modes.codex ?? legacyMode),
   };
+  const weeklyPrewarmModes: WeeklyPrewarmModes = {
+    antigravity: normalizePrewarmMode(weeklyModes.antigravity),
+    opus: normalizePrewarmMode(weeklyModes.opus),
+    codex: normalizePrewarmMode(weeklyModes.codex),
+  };
   return {
     pollIntervalMs: clampPollInterval(source.pollIntervalMs),
     notifyOnFull: typeof source.notifyOnFull === "boolean" ? source.notifyOnFull : QUOTA_SETTINGS_DEFAULTS.notifyOnFull,
     prewarmMode: prewarmModes.antigravity,
     prewarmModes,
     accountPrewarmModes: normalizeAccountPrewarmModes((source as Record<string, unknown>).accountPrewarmModes),
+    weeklyPrewarmModes,
+    accountWeeklyPrewarmModes: normalizeAccountWeeklyPrewarmModes((source as Record<string, unknown>).accountWeeklyPrewarmModes),
     notifications: Object.fromEntries(Object.entries(QUOTA_NOTIFICATION_DEFAULTS).map(([key, defaultValue]) => [
       key,
       typeof notifications[key] === "boolean" ? notifications[key] as boolean : defaultValue,

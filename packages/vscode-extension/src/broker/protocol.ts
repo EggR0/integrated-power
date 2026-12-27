@@ -90,7 +90,7 @@ export interface TaskEnvelope {
   updatedAt: string;
 }
 
-export type AgentStateKind = "not_installed" | "unlinked" | "waiting" | "error" | "available";
+export type AgentStateKind = "not_installed" | "unlinked" | "waiting" | "error" | "available" | "ide_only";
 
 export interface AgentCapability {
   provider: ProviderId;
@@ -231,6 +231,7 @@ export interface CreateTaskInput {
   tags?: string[];
   recommendedProvider?: ProviderId;
   rawInput?: string;
+  resumeIsolatedWorkspace?: { root: string; branch: string; basePath: string };
 }
 
 export interface DelegateTaskInput {

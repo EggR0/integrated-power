@@ -282,6 +282,26 @@ export function getTodoStatusInfo(status: HubTodoStatus): { marker: string; labe
   }
 }
 
+export function getScheduleBadgeInfo(todo: HubTodoItem): { policyLabel: string; providerLabel: string } | null {
+  const policy = todo.schedulePolicy;
+  if (!policy || policy === "manual") return null;
+  const policyLabel = policy === "next_5h_reset"
+    ? "⏱ 5h 리셋 후"
+    : policy === "next_weekly_reset"
+      ? "⏱ 주간 리셋 후"
+      : policy === "when_quota_available"
+        ? "⏱ 쿼터 여유 시"
+        : "⚡ 즉시 자동";
+  const providerLabel = todo.preferredProvider === "openai.codex.app"
+    ? "Codex"
+    : todo.preferredProvider === "google.antigravity.ide"
+      ? "Antigravity"
+      : todo.preferredProvider === "local.openai-compatible"
+        ? "로컬 LLM"
+        : "자동";
+  return { policyLabel, providerLabel };
+}
+
 /**
  * Renders the Hub Todo List HTML with compact status, unanswered questions,
  * and explicit dispatch actions.
@@ -299,6 +319,7 @@ export function renderHubTodoListHtml(todos: HubTodoItem[]): string {
 
   for (const todo of todos) {
     const statusInfo = getTodoStatusInfo(todo.status);
+    const scheduleBadge = getScheduleBadgeInfo(todo);
     const featureOwned = Array.isArray(todo.clarificationAnswers);
     const questions = Array.isArray(todo.clarificationQuestions) ? todo.clarificationQuestions : [];
     const answeredIds = new Set((todo.clarificationAnswers || []).filter((answer) => answer.answer?.trim()).map((answer) => answer.id));
@@ -311,12 +332,45 @@ export function renderHubTodoListHtml(todos: HubTodoItem[]): string {
       <div class="hub-todo-title">${escapeHtml(todo.title)}</div>
       <span class="hub-todo-status" style="${statusInfo.badgeStyle}">${escapeHtml(statusInfo.label)}</span>
       ${!featureOwned && (todo.status === "needs_clarification" || todo.status === "analysis_pending") ? `<span class="hub-todo-legacy-label">기존 항목</span>` : ""}
-    </div>
+    </div>`;
+
+    if (scheduleBadge || todo.lastScheduleReason || todo.interruptedByQuotaWindow) {
+      const resumeBadge = todo.interruptedByQuotaWindow
+        ? `<span class="hub-resume-badge">⏸ ${todo.interruptedByQuotaWindow === "weekly" ? "주간" : "5시간"} 쿼터 소진 중단 · 이어하기 예약${todo.resumeWorktreeBranch ? ` (${escapeHtml(todo.resumeWorktreeBranch)})` : ""}</span>`
+        : "";
+      html += `
+    <div class="hub-todo-meta-row">
+      ${scheduleBadge ? `<span class="hub-schedule-badge">${escapeHtml(scheduleBadge.policyLabel)} · ${escapeHtml(scheduleBadge.providerLabel)}</span>` : ""}
+      ${resumeBadge}
+      ${todo.lastScheduleReason ? `<span class="hub-schedule-reason">${escapeHtml(todo.lastScheduleReason)}</span>` : ""}
+    </div>`;
+    }
+
+    if (todo.lastDispatchError) {
+      html += `
+    <div class="hub-todo-error">⚠️ ${escapeHtml(todo.lastDispatchError)}</div>`;
+    }
+
+    if (todo.status === "done" && todo.executionSummary) {
+      const summary = todo.executionSummary.length > 180
+        ? `${todo.executionSummary.slice(0, 177)}...`
+        : todo.executionSummary;
+      html += `
+    <div class="hub-todo-summary">${escapeHtml(summary)}</div>`;
+    }
+
+    html += `
 
     `;
 
     // Action Section depending on status
-    if ((todo.status === "needs_clarification" || todo.status === "analysis_pending") && questions.length > 0) {
+    if (todo.status === "analysis_pending" && featureOwned && questions.length === 0) {
+      html += `
+    <div class="hub-todo-action hub-todo-action-pending">
+      <span>로컬 LLM 판별 대기 중</span>
+      <button class="hub-btn-mark-ready" type="button" data-hub-ready-id="${escapeHtml(todo.id)}">바로 준비</button>
+    </div>`;
+    } else if ((todo.status === "needs_clarification" || todo.status === "analysis_pending") && questions.length > 0) {
       html += `
     <div class="hub-clarification-summary">
       ${unansweredQuestions.length ? `추가 질문 ${unansweredQuestions.length}개` : "추가 답변 대기 없음"}
@@ -331,14 +385,17 @@ export function renderHubTodoListHtml(todos: HubTodoItem[]): string {
     <!-- Dispatch Action Section -->
     <div class="hub-todo-action hub-todo-action-ready">
       <span>판별이 끝났습니다</span>
-      <button class="hub-btn-dispatch" data-hub-dispatch-id="${escapeHtml(todo.id)}">
-        배당 실행
-      </button>
+      <div class="hub-todo-action-buttons">
+        ${scheduleBadge ? `<button class="hub-btn-cancel-schedule" type="button" data-hub-cancel-schedule-id="${escapeHtml(todo.id)}">예약 취소</button>` : ""}
+        <button class="hub-btn-dispatch" data-hub-dispatch-id="${escapeHtml(todo.id)}">
+          배당 실행
+        </button>
+      </div>
     </div>`;
     } else if (todo.status === "in_progress") {
       html += `
     <!-- In Progress Section -->
-    <div class="hub-todo-action hub-todo-action-progress">작업이 실행 중입니다</div>`;
+    <div class="hub-todo-action hub-todo-action-progress">작업이 실행 중입니다${todo.assignedRoute ? ` (${escapeHtml(todo.assignedRoute)})` : ""}</div>`;
     } else if (todo.status === "awaiting_approval") {
       html += `
     <!-- Approval Section -->

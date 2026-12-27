@@ -8,12 +8,25 @@ export interface AccountPrewarmModes {
   opus?: "click" | "once" | "always";
 }
 
+export interface WeeklyPrewarmModes {
+  antigravity: "click" | "once" | "always";
+  opus: "click" | "once" | "always";
+  codex: "click" | "once" | "always";
+}
+
+export interface AccountWeeklyPrewarmModes {
+  antigravity?: "click" | "once" | "always";
+  opus?: "click" | "once" | "always";
+}
+
 export interface QuotaSettings {
   pollIntervalMs: number;
   notifyOnFull: boolean;
   prewarmMode: "click" | "once" | "always";
   prewarmModes: { antigravity: "click" | "once" | "always"; argon?: "click" | "once" | "always"; opus: "click" | "once" | "always"; codex: "click" | "once" | "always" };
   accountPrewarmModes?: Record<string, AccountPrewarmModes>;
+  weeklyPrewarmModes?: WeeklyPrewarmModes;
+  accountWeeklyPrewarmModes?: Record<string, AccountWeeklyPrewarmModes>;
   notifications: Record<string, boolean>;
 }
 
@@ -83,6 +96,19 @@ export class QuotaSettingsStore {
         };
       }
     }
+    const mergedAccountWeeklyPrewarmModes: Record<string, AccountWeeklyPrewarmModes> = {
+      ...(stored.settings.accountWeeklyPrewarmModes || {}),
+    };
+    if (incoming.accountWeeklyPrewarmModes && typeof incoming.accountWeeklyPrewarmModes === "object" && !Array.isArray(incoming.accountWeeklyPrewarmModes)) {
+      for (const [rawEmail, rawModes] of Object.entries(incoming.accountWeeklyPrewarmModes)) {
+        const email = rawEmail.trim().toLowerCase();
+        if (!email || !rawModes || typeof rawModes !== "object" || Array.isArray(rawModes)) continue;
+        mergedAccountWeeklyPrewarmModes[email] = {
+          ...(mergedAccountWeeklyPrewarmModes[email] || {}),
+          ...rawModes,
+        };
+      }
+    }
     const normalized = sharedQuotaSettings.mergeQuotaSettings({
       ...stored.settings,
       ...incoming,
@@ -92,6 +118,10 @@ export class QuotaSettingsStore {
           ? { antigravity: legacyMode, argon: legacyMode, opus: legacyMode, codex: legacyMode }
           : stored.settings.prewarmModes,
       accountPrewarmModes: mergedAccountPrewarmModes,
+      weeklyPrewarmModes: incoming.weeklyPrewarmModes
+        ? { ...(stored.settings.weeklyPrewarmModes || { antigravity: "click", opus: "click", codex: "click" }), ...incoming.weeklyPrewarmModes }
+        : stored.settings.weeklyPrewarmModes,
+      accountWeeklyPrewarmModes: mergedAccountWeeklyPrewarmModes,
       notifications: { ...stored.settings.notifications, ...incoming.notifications },
     });
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ expectedRevision: input.expectedRevision, settings: normalized, initializeFrom: input.initializeFrom ?? null })).digest("hex");

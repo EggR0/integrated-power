@@ -20,68 +20,10 @@ struct PositionFile(PathBuf);
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![manage_ai_ops])
+        .invoke_handler(tauri::generate_handler![manage_ai_ops, restart_broker])
         .manage(BrokerProcess(Mutex::new(None)))
         .setup(|app| {
-            let launcher = broker_launcher(&app.handle());
-            if let Some(launcher) = launcher {
-                let node = std::env::var("INTEGRATED_POWER_NODE")
-                    .ok()
-                    .or_else(|| bundled_node(app))
-                    .unwrap_or_else(|| "node".to_string());
-                let mut command = Command::new(node);
-                command.arg(&launcher);
-                // The bundled frontend and CSP use the canonical product port.
-                // Do not inherit an isolated-test override into the installed app.
-                command.env("INTEGRATED_POWER_BROKER_PORT", CANONICAL_BROKER_PORT);
-                if let Some(module) = launcher
-                    .parent()
-                    .map(|parent| parent.join("broker-out").join("broker"))
-                {
-                    if module.exists() {
-                        command.env("INTEGRATED_POWER_BROKER_MODULE", &module);
-                        let asset_root = module.join("resources");
-                        if asset_root.is_dir() {
-                            command.env("INTEGRATED_POWER_BROKER_ASSET_ROOT", &asset_root);
-                            let local_scripts = asset_root
-                                .join("assets")
-                                .join("ip-orchestrator-plugin")
-                                .join("skills")
-                                .join("ip-orchestrator")
-                                .join("scripts");
-                            if local_scripts.is_dir() {
-                                command.env("INTEGRATED_POWER_LOCAL_SCRIPTS", local_scripts);
-                            }
-                        }
-                    }
-                }
-
-                let log_dir = state_root(&app.handle());
-                let _ = fs::create_dir_all(&log_dir);
-                command.env("INTEGRATED_POWER_STATE_ROOT", &log_dir);
-                let log_path = log_dir.join("broker.log");
-                if let Ok(out_file) = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                {
-                    if let Ok(err_file) = out_file.try_clone() {
-                        command.stdout(std::process::Stdio::from(out_file));
-                        command.stderr(std::process::Stdio::from(err_file));
-                    } else {
-                        command.stdout(std::process::Stdio::from(out_file));
-                    }
-                }
-
-                #[cfg(windows)]
-                command.creation_flags(CREATE_NO_WINDOW);
-
-                if let Ok(child) = command.spawn() {
-                    if let Ok(mut process) = app.state::<BrokerProcess>().0.lock() {
-                        *process = Some(child);
-                    }
-                }
-            }
+            let _ = spawn_broker_process(&app.handle());
 
             let position_file = position_file(&app.handle());
             let _ = fs::create_dir_all(position_file.parent().unwrap_or_else(|| Path::new(".")));
@@ -143,6 +85,76 @@ fn main() {
 }
 
 #[tauri::command]
+fn restart_broker(app: AppHandle) -> Result<String, String> {
+    if let Ok(mut process) = app.state::<BrokerProcess>().0.lock() {
+        if let Some(mut child) = process.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    spawn_broker_process(&app)?;
+    Ok("Broker process spawned".to_string())
+}
+
+fn spawn_broker_process<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let launcher = broker_launcher(app).ok_or_else(|| "broker-server.js launcher not found".to_string())?;
+    let node = std::env::var("INTEGRATED_POWER_NODE")
+        .ok()
+        .or_else(|| bundled_node(app))
+        .unwrap_or_else(|| "node".to_string());
+    let mut command = Command::new(node);
+    command.arg(&launcher);
+    command.env("INTEGRATED_POWER_BROKER_PORT", CANONICAL_BROKER_PORT);
+    if let Some(module) = launcher
+        .parent()
+        .map(|parent| parent.join("broker-out").join("broker"))
+    {
+        if module.exists() {
+            command.env("INTEGRATED_POWER_BROKER_MODULE", &module);
+            let asset_root = module.join("resources");
+            if asset_root.is_dir() {
+                command.env("INTEGRATED_POWER_BROKER_ASSET_ROOT", &asset_root);
+                let local_scripts = asset_root
+                    .join("assets")
+                    .join("ip-orchestrator-plugin")
+                    .join("skills")
+                    .join("ip-orchestrator")
+                    .join("scripts");
+                if local_scripts.is_dir() {
+                    command.env("INTEGRATED_POWER_LOCAL_SCRIPTS", local_scripts);
+                }
+            }
+        }
+    }
+
+    let log_dir = state_root(app);
+    let _ = fs::create_dir_all(&log_dir);
+    command.env("INTEGRATED_POWER_STATE_ROOT", &log_dir);
+    let log_path = log_dir.join("broker.log");
+    if let Ok(out_file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        if let Ok(err_file) = out_file.try_clone() {
+            command.stdout(std::process::Stdio::from(out_file));
+            command.stderr(std::process::Stdio::from(err_file));
+        } else {
+            command.stdout(std::process::Stdio::from(out_file));
+        }
+    }
+
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let child = command.spawn().map_err(|e| format!("Failed to spawn broker: {e}"))?;
+    if let Ok(mut process) = app.state::<BrokerProcess>().0.lock() {
+        *process = Some(child);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn manage_ai_ops(app: AppHandle, action: String, endpoint: Option<String>, obsidian_models: Option<String>, obsidian_knowledge: Option<String>, result_idle_seconds: Option<u32>) -> Result<String, String> {
     if !AI_OPS_ACTIONS.contains(&action.as_str()) {
         return Err("Unsupported AI Ops action.".to_string());
@@ -181,7 +193,7 @@ fn manage_ai_ops(app: AppHandle, action: String, endpoint: Option<String>, obsid
     }
 }
 
-fn show_and_restore_window<R: tauri::Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
+fn show_and_restore_window<R: tauri::Runtime>(_app: &AppHandle<R>, window: &WebviewWindow<R>) {
     let _ = window.center();
     let _ = window.show();
     let _ = window.unminimize();
@@ -280,7 +292,7 @@ fn broker_launcher<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
-fn bundled_node<R: tauri::Runtime>(app: &tauri::App<R>) -> Option<String> {
+fn bundled_node<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
     app.path()
         .resource_dir()
         .ok()

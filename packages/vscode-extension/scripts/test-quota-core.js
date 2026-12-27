@@ -261,6 +261,27 @@ test("settings merge + coercion", () => {
   assert.deepStrictEqual(JSON.parse(JSON.stringify(accountScoped.accountPrewarmModes)), {
     "user@example.com": { antigravity: "always", opus: "once" },
   }, "accountPrewarmModes must normalize keys to lowercase, keep valid targets, and drop empty entries");
+  const weeklyDefaults = shared.mergeQuotaSettings({ prewarmMode: "always" });
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(weeklyDefaults.weeklyPrewarmModes)), {
+    antigravity: "click",
+    opus: "click",
+    codex: "click",
+  }, "legacy 5h prewarmMode must not unexpectedly arm weeklyPrewarmModes");
+  const weeklyConfigured = shared.mergeQuotaSettings({
+    weeklyPrewarmModes: { antigravity: "once", opus: "always", codex: "click" },
+    accountWeeklyPrewarmModes: {
+      " User@Example.com ": { antigravity: "once", argon: "always", opus: "always" },
+      "empty@example.com": {},
+    },
+  });
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(weeklyConfigured.weeklyPrewarmModes)), {
+    antigravity: "once",
+    opus: "always",
+    codex: "click",
+  });
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(weeklyConfigured.accountWeeklyPrewarmModes)), {
+    "user@example.com": { antigravity: "once", opus: "always" },
+  }, "accountWeeklyPrewarmModes must normalize keys, keep only antigravity/opus, and strip argon");
 });
 
 // ---------------------------------------------------------------------------

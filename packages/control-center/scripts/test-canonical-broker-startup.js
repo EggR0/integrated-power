@@ -131,6 +131,7 @@ async function main() {
     await stop(restarted);
   }
 
+  const expectedBrokerVersion = JSON.parse(fs.readFileSync(path.join(runtimeBroker, "broker-manifest.json"), "utf8")).brokerVersion;
   const mcp = spawn(process.execPath, [path.join(isolated, "mcp-server.js")], { cwd: temp, env, stdio: ["pipe", "pipe", "pipe"] });
   try {
     const output = await mcpRequest(mcp, { jsonrpc: "2.0", id: 1, method: "tools/list" });
@@ -139,14 +140,14 @@ async function main() {
     await waitForHealth(port, mcp);
     const mcpHealth = await getJson(port, "/health");
     assert.equal(mcpHealth.service, "integrated-power-broker");
-    assert.equal(mcpHealth.brokerVersion, "0.15.0");
+    assert.equal(mcpHealth.brokerVersion, expectedBrokerVersion);
     const mcpTasks = await getJson(port, "/v1/tasks");
     assert.ok(mcpTasks.tasks.some((entry) => entry.id === task.id), "MCP-hosted HTTP broker exposes the same canonical ledger tasks");
   } finally {
     await stop(mcp);
   }
 
-  process.stdout.write(JSON.stringify({ port, taskId: task.id, canonicalLedger: path.join(stateRoot, "broker", "events.enc.jsonl"), httpRestartContinuity: true, mcpStarted: true, mcpHttpAutoStarted: true, mcpHealthVersion: "0.15.0" }));
+  process.stdout.write(JSON.stringify({ port, taskId: task.id, canonicalLedger: path.join(stateRoot, "broker", "events.enc.jsonl"), httpRestartContinuity: true, mcpStarted: true, mcpHttpAutoStarted: true, mcpHealthVersion: expectedBrokerVersion }));
 }
 
 function freePort() {

@@ -79,6 +79,7 @@ export interface LiveTokenStatus {
 
   taskRouting: "normal" | "degraded" | "critical";
   lastSync: string;
+  refreshing?: boolean;
   errors?: string[];
   quotaPools?: QuotaPoolInfo[];
   localComputeStatus: {
@@ -116,7 +117,87 @@ export interface TokenStatusScannerOptions {
   tokenStatusPath?: string | null;
 }
 
+const HEADLESS_SWR_REFRESH_MS = 10_000;
 const headlessManagers = new Map<string, TokenManager>();
+const backgroundRefreshes = new Map<string, Promise<void>>();
+const lastHeadlessSnapshots = new Map<string, { savedAt: number; status: LiveTokenStatus }>();
+
+function getOrCreateHeadlessManager(managerKey: string, assetRoot: string): TokenManager {
+  let manager = headlessManagers.get(managerKey);
+  if (!manager) {
+    manager = new TokenManager(createHeadlessTokenManagerHost(), assetRoot);
+    headlessManagers.set(managerKey, manager);
+  }
+  return manager;
+}
+
+function hasMeasurableQuota(status: TokenStatus): boolean {
+  if (!Array.isArray(status.quotaPools)) return false;
+  return status.quotaPools.some((pool) => {
+    if (!pool || pool.provider === "local") return false;
+    const pct = quotaPercentageOrUndefined(pool.remainingPercentage);
+    const measuredAt = Date.parse(String(pool.measuredAt ?? ""));
+    return pct !== undefined && Number.isFinite(measuredAt) && measuredAt > 0;
+  });
+}
+
+function persistHeadlessTokenStatus(statePath: string, status: TokenStatus, nowDate: Date): void {
+  if (!hasMeasurableQuota(status)) return;
+  const pools = status.quotaPools?.map((pool) => ({
+    id: pool.id,
+    provider: pool.provider,
+    remainingPercentage: quotaPercentageOrUndefined(pool.remainingPercentage),
+    resetTime: pool.resetTime,
+    measuredAt: pool.measuredAt,
+    windowDurationMins: pool.windowDurationMins,
+    source: pool.source,
+    confidence: pool.confidence,
+  }));
+  const measuredIso = latestMeasurementTimestamp(pools, status.claudeDirectUsage?.lastMeasuredAt);
+  if (!measuredIso) return;
+  const payload = {
+    ...status,
+    lastSync: measuredIso,
+    updatedAt: nowDate.toISOString(),
+    writer: "broker-headless",
+  };
+  const tmpPath = `${statePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+    fs.renameSync(tmpPath, statePath);
+  } catch {
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+}
+
+function triggerBackgroundHeadlessRefresh(
+  managerKey: string,
+  manager: Pick<TokenManager, "getStatus">,
+  statePath: string | undefined,
+  forceRefresh: boolean,
+  now: () => Date,
+): void {
+  if (backgroundRefreshes.has(managerKey)) return;
+  const task = (async () => {
+    try {
+      const status = await manager.getStatus(undefined, { refreshQuota: true, forceRefresh });
+      if (!status) return;
+      const mapped = mapTokenManagerStatus(status);
+      if (hasMeasurableQuota(status)) {
+        lastHeadlessSnapshots.set(managerKey, { savedAt: now().getTime(), status: mapped });
+      }
+      if (statePath) {
+        persistHeadlessTokenStatus(statePath, status, now());
+      }
+    } catch {
+      // Background SWR failures are non-fatal; next poll will retry.
+    } finally {
+      backgroundRefreshes.delete(managerKey);
+    }
+  })();
+  backgroundRefreshes.set(managerKey, task);
+}
 
 // In-process force-refresh hook. The broker runs in the same Node process as
 // the VS Code extension host, so it can ask the live IDE TokenManager to run a
@@ -359,6 +440,11 @@ export async function scanLiveTokenStatus(options: TokenStatusScannerOptions = {
   if (options.force) ideRefreshCompleted = await requestForceRefresh();
 
   const statePath = options.tokenStatusPath === null ? undefined : options.tokenStatusPath ?? findTokenStatusJsonPath();
+  const persistPath = options.tokenStatusPath === null || options.tokenManager
+    ? undefined
+    : (statePath ?? path.join(resolveIntegratedPowerStateRoot(), "token_status.json"));
+  const assetRoot = brokerAssetRoot();
+  const managerKey = `${path.resolve(assetRoot)}|${path.resolve(options.tokenStatusPath ?? resolveIntegratedPowerStateRoot())}`;
   const maxAgeMs = options.maxAgeMs ?? 5 * 60_000;
   let accountStateStale = false;
   if (statePath) {
@@ -366,10 +452,30 @@ export async function scanLiveTokenStatus(options: TokenStatusScannerOptions = {
       const stat = fs.statSync(statePath);
       const data = JSON.parse(fs.readFileSync(statePath, "utf8"));
       const currentNowMs = now().getTime();
-      if (cachedStatusIsFresh(data, currentNowMs, maxAgeMs) && (!options.force || !ideRefreshCompleted || Date.parse(data.lastSync) >= startedAt)) {
+      const forceAllowsCache =
+        !options.force ||
+        (ideRefreshCompleted
+          ? Date.parse(data.lastSync) >= startedAt
+          : data.writer !== "broker-headless");
+      if (cachedStatusIsFresh(data, currentNowMs, maxAgeMs) && forceAllowsCache) {
         accountStateStale = isCachedAccountStateStale(data, stat.mtimeMs, currentNowMs);
         if (!accountStateStale) {
-          return mapCachedTokenStatus(data);
+          const mapped = mapCachedTokenStatus(data);
+          if (!options.tokenManager && !options.force && data.writer === "broker-headless") {
+            const updatedAtMs = Date.parse(String(data.updatedAt ?? data.lastSync ?? ""));
+            const fileAgeMs = Number.isFinite(updatedAtMs) ? currentNowMs - updatedAtMs : currentNowMs - stat.mtimeMs;
+            if (fileAgeMs >= HEADLESS_SWR_REFRESH_MS) {
+              const manager = getOrCreateHeadlessManager(managerKey, assetRoot);
+              triggerBackgroundHeadlessRefresh(managerKey, manager, persistPath, false, now);
+              return { ...mapped, refreshing: true };
+            }
+          }
+          return mapped;
+        }
+        if (!options.tokenManager && !options.force) {
+          const manager = getOrCreateHeadlessManager(managerKey, assetRoot);
+          triggerBackgroundHeadlessRefresh(managerKey, manager, persistPath, true, now);
+          return { ...mapCachedTokenStatus(data), refreshing: true };
         }
       }
     } catch {
@@ -377,19 +483,29 @@ export async function scanLiveTokenStatus(options: TokenStatusScannerOptions = {
     }
   }
 
-  const assetRoot = brokerAssetRoot();
-  const managerKey = `${path.resolve(assetRoot)}|${path.resolve(options.tokenStatusPath ?? resolveIntegratedPowerStateRoot())}`;
-  let manager = options.tokenManager;
-  if (!manager) {
-    manager = headlessManagers.get(managerKey);
-    if (!manager) {
-      const headlessManager = new TokenManager(createHeadlessTokenManagerHost(), assetRoot);
-      manager = headlessManager;
-      headlessManagers.set(managerKey, headlessManager);
+  if (!options.tokenManager && !options.force) {
+    const snap = lastHeadlessSnapshots.get(managerKey);
+    if (snap && now().getTime() - snap.savedAt <= maxAgeMs) {
+      const manager = getOrCreateHeadlessManager(managerKey, assetRoot);
+      triggerBackgroundHeadlessRefresh(managerKey, manager, persistPath, accountStateStale, now);
+      return { ...snap.status, refreshing: true };
     }
   }
+
+  const manager = options.tokenManager ?? getOrCreateHeadlessManager(managerKey, assetRoot);
   const status = await manager.getStatus(undefined, { refreshQuota: true, forceRefresh: options.force === true || accountStateStale });
-  if (status) return mapTokenManagerStatus(status);
+  if (status) {
+    const mapped = mapTokenManagerStatus(status);
+    if (!options.tokenManager) {
+      if (hasMeasurableQuota(status)) {
+        lastHeadlessSnapshots.set(managerKey, { savedAt: now().getTime(), status: mapped });
+      }
+      if (persistPath) {
+        persistHeadlessTokenStatus(persistPath, status, now());
+      }
+    }
+    return mapped;
+  }
   return {
     taskRouting: "normal",
     lastSync: "",

@@ -5,6 +5,7 @@ import type { HubConfig } from "./index";
 
 export const DEFAULT_HUB_CONFIG: HubConfig = {
   autoSyncMarkdown: true,
+  autoDispatchEnabled: true,
   disabledConnectors: [],
 };
 
@@ -49,6 +50,9 @@ export class HubConfigStore {
           autoSyncMarkdown: typeof parsed.autoSyncMarkdown === "boolean"
             ? parsed.autoSyncMarkdown
             : DEFAULT_HUB_CONFIG.autoSyncMarkdown,
+          autoDispatchEnabled: typeof parsed.autoDispatchEnabled === "boolean"
+            ? parsed.autoDispatchEnabled
+            : DEFAULT_HUB_CONFIG.autoDispatchEnabled,
         };
         return { ...this.cachedConfig };
       }
@@ -71,6 +75,9 @@ export class HubConfigStore {
       autoSyncMarkdown: partial.autoSyncMarkdown !== undefined
         ? partial.autoSyncMarkdown
         : current.autoSyncMarkdown,
+      autoDispatchEnabled: partial.autoDispatchEnabled !== undefined
+        ? partial.autoDispatchEnabled
+        : current.autoDispatchEnabled,
     };
     this.saveConfig(updated);
     return updated;

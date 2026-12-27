@@ -102,6 +102,19 @@ export type TodoOriginChannel =
   | "mcp"
   | "api";
 
+export type TodoSchedulePolicy =
+  | "manual"
+  | "immediate"
+  | "next_5h_reset"
+  | "next_weekly_reset"
+  | "when_quota_available";
+
+export type TodoPreferredProvider =
+  | "auto"
+  | "openai.codex.app"
+  | "google.antigravity.ide"
+  | "local.openai-compatible";
+
 export interface HubTodoItem {
   id: string;
   blockId: string;
@@ -122,6 +135,28 @@ export interface HubTodoItem {
   allowManualCredit: boolean;
   linkedBrokerTaskId?: string;
   assignedRoute?: string;
+  schedulePolicy?: TodoSchedulePolicy;
+  preferredProvider?: TodoPreferredProvider;
+  minQuotaPct?: number;
+  workspacePath?: string;
+  scheduledAt?: string;
+  scheduledBaselineResetAt?: string;
+  scheduledBaselinePct?: number;
+  autoExecuteApproved?: boolean;
+  dispatchAttempts?: number;
+  dispatchNextAttemptAt?: string;
+  lastScheduleEvalAt?: string;
+  lastScheduleReason?: string;
+  lastDispatchError?: string;
+  executionSummary?: string;
+  resumeProvider?: string;
+  resumeSessionId?: string;
+  resumeWorktreePath?: string;
+  resumeWorktreeBranch?: string;
+  resumeBaseWorkspacePath?: string;
+  resumePartialOutput?: string;
+  interruptedByQuotaWindow?: "5h" | "weekly";
+  quotaInterruptionCount?: number;
   originChannel: TodoOriginChannel;
   createdAt: string;
   updatedAt: string;
@@ -161,6 +196,7 @@ export interface HubConfig {
   customTodoFilePath?: string;
   disabledConnectors?: string[];
   autoSyncMarkdown: boolean;
+  autoDispatchEnabled?: boolean;
 }
 
 export interface HubOverviewSnapshot {

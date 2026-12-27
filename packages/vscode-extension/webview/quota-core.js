@@ -64,6 +64,7 @@ var IPQuota = (() => {
     mergeQuotaSettings: () => mergeQuotaSettings,
     modelDiscoveryUrls: () => modelDiscoveryUrls,
     normalizeAccountPrewarmModes: () => normalizeAccountPrewarmModes,
+    normalizeAccountWeeklyPrewarmModes: () => normalizeAccountWeeklyPrewarmModes,
     normalizeModelPrewarmModes: () => normalizeModelPrewarmModes,
     normalizePrewarmMode: () => normalizePrewarmMode,
     parseExternalPayload: () => parseExternalPayload,
@@ -1026,6 +1027,8 @@ var IPQuota = (() => {
     prewarmMode: "click",
     prewarmModes: Object.freeze({ antigravity: "click", argon: "click", opus: "click", codex: "click" }),
     accountPrewarmModes: Object.freeze({}),
+    weeklyPrewarmModes: Object.freeze({ antigravity: "click", opus: "click", codex: "click" }),
+    accountWeeklyPrewarmModes: Object.freeze({}),
     notifications: QUOTA_NOTIFICATION_DEFAULTS
   });
   function clampPollInterval(value) {
@@ -1050,11 +1053,29 @@ var IPQuota = (() => {
     }
     return result;
   }
+  function normalizeAccountWeeklyPrewarmModes(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result = {};
+    for (const [rawEmail, rawModes] of Object.entries(raw)) {
+      const email = rawEmail.trim().toLowerCase();
+      if (!email || !rawModes || typeof rawModes !== "object" || Array.isArray(rawModes)) continue;
+      const modeObj = rawModes;
+      const normalized = {};
+      if (modeObj.antigravity !== void 0) normalized.antigravity = normalizePrewarmMode(modeObj.antigravity);
+      if (modeObj.opus !== void 0) normalized.opus = normalizePrewarmMode(modeObj.opus);
+      if (Object.keys(normalized).length > 0) {
+        result[email] = { ...result[email] || {}, ...normalized };
+      }
+    }
+    return result;
+  }
   function mergeQuotaSettings(partial) {
     const source = partial && typeof partial === "object" ? partial : {};
     const legacyMode = normalizePrewarmMode(source.prewarmMode);
     const sourceModes = source.prewarmModes;
     const modes = sourceModes && typeof sourceModes === "object" ? sourceModes : {};
+    const sourceWeeklyModes = source.weeklyPrewarmModes;
+    const weeklyModes = sourceWeeklyModes && typeof sourceWeeklyModes === "object" ? sourceWeeklyModes : {};
     const sourceNotifications = source.notifications;
     const notifications = sourceNotifications && typeof sourceNotifications === "object" ? sourceNotifications : {};
     const prewarmModes = {
@@ -1063,12 +1084,19 @@ var IPQuota = (() => {
       opus: normalizePrewarmMode(modes.opus ?? legacyMode),
       codex: normalizePrewarmMode(modes.codex ?? legacyMode)
     };
+    const weeklyPrewarmModes = {
+      antigravity: normalizePrewarmMode(weeklyModes.antigravity),
+      opus: normalizePrewarmMode(weeklyModes.opus),
+      codex: normalizePrewarmMode(weeklyModes.codex)
+    };
     return {
       pollIntervalMs: clampPollInterval(source.pollIntervalMs),
       notifyOnFull: typeof source.notifyOnFull === "boolean" ? source.notifyOnFull : QUOTA_SETTINGS_DEFAULTS.notifyOnFull,
       prewarmMode: prewarmModes.antigravity,
       prewarmModes,
       accountPrewarmModes: normalizeAccountPrewarmModes(source.accountPrewarmModes),
+      weeklyPrewarmModes,
+      accountWeeklyPrewarmModes: normalizeAccountWeeklyPrewarmModes(source.accountWeeklyPrewarmModes),
       notifications: Object.fromEntries(Object.entries(QUOTA_NOTIFICATION_DEFAULTS).map(([key, defaultValue]) => [
         key,
         typeof notifications[key] === "boolean" ? notifications[key] : defaultValue

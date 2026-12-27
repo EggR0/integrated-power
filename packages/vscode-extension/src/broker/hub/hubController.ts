@@ -9,6 +9,8 @@ import type {
   HubTodoJudgment,
   HubTodoAnswer,
   TodoOriginChannel,
+  TodoPreferredProvider,
+  TodoSchedulePolicy,
   ClarificationQuestion,
   CategoryPlaybook,
   EcosystemSnapshot,
@@ -112,6 +114,12 @@ export class HubController {
   private readonly todoJudge: TodoJudge;
   private activeJudgmentTodoId?: string;
   private nextJudgmentAllowedAt = 0;
+  private readonly activeDispatches = new Map<string, ProviderId>();
+  private tokenStatusReader?: () => Promise<any>;
+
+  public setTokenStatusReader(reader: () => Promise<any>): void {
+    this.tokenStatusReader = reader;
+  }
 
   public constructor(
     stateRoot?: string,
@@ -129,6 +137,42 @@ export class HubController {
     this.todoSync = todoSync || new TodoMarkdownSync();
     this.todoJudge = todoJudge;
     this.loadTodos();
+    this.recoverOrphanedInProgressTodos();
+  }
+
+  private recoverOrphanedInProgressTodos(): void {
+    let changed = false;
+    const now = new Date().toISOString();
+    for (let i = 0; i < this.todos.length; i++) {
+      const todo = this.todos[i];
+      if (todo.status === "in_progress" && !this.activeDispatches.has(todo.id)) {
+        this.todos[i] = {
+          ...todo,
+          status: "ready",
+          schedulePolicy: "manual",
+          lastDispatchError: "이전 브로커 세션 종료로 실행이 중단되었습니다. 확인 후 다시 실행하세요.",
+          lastScheduleReason: "중단 복구됨 (수동 확인 필요)",
+          updatedAt: now,
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveTodos();
+      try {
+        this.syncTodoStateToMarkdown();
+      } catch {
+        // Non-fatal if markdown path is not yet configured
+      }
+    }
+  }
+
+  public hasScheduledTodos(): boolean {
+    const config = this.configStore.getConfig();
+    if (config.autoDispatchEnabled === false) return false;
+    return this.todos.some(
+      (todo) => todo.status === "ready" && Boolean(todo.schedulePolicy && todo.schedulePolicy !== "manual")
+    );
   }
 
   public getConfigStore(): HubConfigStore {
@@ -328,6 +372,13 @@ export class HubController {
     originChannel?: TodoOriginChannel;
     categoryOverride?: string;
     allowManualCredit?: boolean;
+    schedulePolicy?: TodoSchedulePolicy;
+    preferredProvider?: TodoPreferredProvider;
+    minQuotaPct?: number;
+    workspacePath?: string;
+    autoExecuteApproved?: boolean;
+    skipAnalysis?: boolean;
+    tokenSnapshot?: any;
   }): Promise<HubTodoItem> {
     const rawText = input.text.trim();
     if (!rawText) {
@@ -337,25 +388,64 @@ export class HubController {
     const id = `todo-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
     const blockId = `tsk-${crypto.randomBytes(4).toString("hex")}`;
     const shared = getSharedHub();
-    const privacyTier = shared?.classifyDomainAndPrivacy?.(rawText)?.privacyTier || "strictly_local";
+    const domainClassification = shared?.classifyDomainAndPrivacy?.(rawText);
+    const privacyTier = domainClassification?.privacyTier || "strictly_local";
+    const domain = domainClassification?.domain || "core";
+    const schedulePolicy: TodoSchedulePolicy = shared?.normalizeTodoSchedulePolicy
+      ? shared.normalizeTodoSchedulePolicy(input.schedulePolicy)
+      : (input.schedulePolicy || "manual");
+    const preferredProvider: TodoPreferredProvider = shared?.normalizeTodoPreferredProvider
+      ? shared.normalizeTodoPreferredProvider(input.preferredProvider)
+      : (input.preferredProvider || "auto");
+    const isStrictlyLocal = privacyTier === "strictly_local";
+    const autoExecuteApproved = isStrictlyLocal ? false : Boolean(input.autoExecuteApproved);
+    const allowManualCredit = isStrictlyLocal
+      ? false
+      : (input.allowManualCredit ?? shared?.hasExplicitManualCreditOptIn?.(rawText) ?? false);
+    const minQuotaPct = typeof input.minQuotaPct === "number" && Number.isFinite(input.minQuotaPct)
+      ? Math.max(1, Math.min(100, Math.round(input.minQuotaPct)))
+      : undefined;
+    const workspacePath = typeof input.workspacePath === "string" && input.workspacePath.trim()
+      ? path.resolve(input.workspacePath.trim())
+      : undefined;
+    const baseline = (schedulePolicy === "next_5h_reset" || schedulePolicy === "next_weekly_reset") && shared?.captureScheduleBaseline
+      ? shared.captureScheduleBaseline(input.tokenSnapshot, preferredProvider, schedulePolicy)
+      : {};
+    const skipAnalysis = input.skipAnalysis === true;
     const now = new Date().toISOString();
     const item: HubTodoItem = {
       id,
       blockId,
       title: rawText.split("\n")[0].trim().substring(0, 80),
       rawText,
-      status: "analysis_pending",
-      domain: "core",
+      status: skipAnalysis ? "ready" : "analysis_pending",
+      domain,
       privacyTier,
       category: input.categoryOverride || "general",
       urgencyScore: 0,
       clarificationQuestions: [],
       clarificationAnswers: [],
+      ...(skipAnalysis ? {} : {
+        analysisAttempts: 0,
+        analysisNextAttemptAt: now,
+        analysisCategoryOverride: input.categoryOverride,
+      }),
       contextNotes: [],
-      allowManualCredit: input.allowManualCredit ?? shared?.hasExplicitManualCreditOptIn?.(rawText) ?? false,
-      analysisAttempts: 0,
-      analysisNextAttemptAt: now,
-      analysisCategoryOverride: input.categoryOverride,
+      allowManualCredit,
+      ...(schedulePolicy !== "manual" ? {
+        schedulePolicy,
+        preferredProvider,
+        scheduledAt: now,
+        autoExecuteApproved,
+        ...(minQuotaPct !== undefined ? { minQuotaPct } : {}),
+        ...(baseline.scheduledBaselineResetAt ? { scheduledBaselineResetAt: baseline.scheduledBaselineResetAt } : {}),
+        ...(baseline.scheduledBaselinePct !== undefined ? { scheduledBaselinePct: baseline.scheduledBaselinePct } : {}),
+      } : {
+        ...(preferredProvider !== "auto" ? { preferredProvider } : {}),
+        ...(autoExecuteApproved ? { autoExecuteApproved } : {}),
+        ...(minQuotaPct !== undefined ? { minQuotaPct } : {}),
+      }),
+      ...(workspacePath ? { workspacePath } : {}),
       originChannel: input.originChannel || "dashboard",
       createdAt: now,
       updatedAt: now,
@@ -375,13 +465,97 @@ export class HubController {
       this.saveTodos();
       const updated = this.todos.find((t) => t.id === id);
       if (updated) {
-        this.scheduleTodoJudgment(id, input.categoryOverride);
+        if (!skipAnalysis) this.scheduleTodoJudgment(id, input.categoryOverride);
         return updated;
       }
     }
 
-    this.scheduleTodoJudgment(id, input.categoryOverride);
+    if (!skipAnalysis) this.scheduleTodoJudgment(id, input.categoryOverride);
     return this.getTodo(id) || item;
+  }
+
+  public markTodoReady(id: string): HubTodoItem {
+    const index = this.todos.findIndex((t) => t.id === id || t.blockId === id);
+    if (index === -1) {
+      throw new Error(`Todo not found: ${id}`);
+    }
+    const todo = this.todos[index];
+    if (todo.status !== "analysis_pending" && todo.status !== "needs_clarification") {
+      return todo;
+    }
+    const updated: HubTodoItem = {
+      ...todo,
+      status: "ready",
+      clarificationQuestions: [],
+      updatedAt: new Date().toISOString(),
+    };
+    delete updated.analysisAttempts;
+    delete updated.analysisNextAttemptAt;
+    delete updated.analysisCategoryOverride;
+    this.todos[index] = updated;
+    this.saveTodos();
+    this.syncTodoStateToMarkdown();
+    return this.getTodo(updated.id) || updated;
+  }
+
+  public updateTodoSchedule(
+    id: string,
+    patch: {
+      schedulePolicy?: TodoSchedulePolicy;
+      preferredProvider?: TodoPreferredProvider;
+      minQuotaPct?: number;
+      workspacePath?: string;
+      autoExecuteApproved?: boolean;
+      allowManualCredit?: boolean;
+    },
+    tokenSnapshot?: any,
+  ): HubTodoItem {
+    const index = this.todos.findIndex((t) => t.id === id || t.blockId === id);
+    if (index === -1) {
+      throw new Error(`Todo not found: ${id}`);
+    }
+    const current = this.todos[index];
+    const shared = getSharedHub();
+    const isStrictlyLocal = current.privacyTier === "strictly_local";
+    const schedulePolicy: TodoSchedulePolicy = patch.schedulePolicy !== undefined
+      ? (shared?.normalizeTodoSchedulePolicy ? shared.normalizeTodoSchedulePolicy(patch.schedulePolicy) : patch.schedulePolicy)
+      : (current.schedulePolicy || "manual");
+    const preferredProvider: TodoPreferredProvider = patch.preferredProvider !== undefined
+      ? (shared?.normalizeTodoPreferredProvider ? shared.normalizeTodoPreferredProvider(patch.preferredProvider) : patch.preferredProvider)
+      : (current.preferredProvider || "auto");
+    const now = new Date().toISOString();
+    const rearmed = schedulePolicy !== "manual";
+    const baseline = (schedulePolicy === "next_5h_reset" || schedulePolicy === "next_weekly_reset") && shared?.captureScheduleBaseline
+      ? shared.captureScheduleBaseline(tokenSnapshot, preferredProvider, schedulePolicy)
+      : {};
+    const next: HubTodoItem = {
+      ...current,
+      schedulePolicy,
+      preferredProvider,
+      autoExecuteApproved: isStrictlyLocal
+        ? false
+        : (patch.autoExecuteApproved !== undefined ? Boolean(patch.autoExecuteApproved) : Boolean(current.autoExecuteApproved)),
+      allowManualCredit: isStrictlyLocal
+        ? false
+        : (patch.allowManualCredit !== undefined ? Boolean(patch.allowManualCredit) : current.allowManualCredit),
+      ...(patch.minQuotaPct !== undefined
+        ? { minQuotaPct: Math.max(1, Math.min(100, Math.round(Number(patch.minQuotaPct)))) }
+        : {}),
+      ...(patch.workspacePath !== undefined
+        ? { workspacePath: patch.workspacePath ? path.resolve(patch.workspacePath) : undefined }
+        : {}),
+      ...(rearmed ? { scheduledAt: now, dispatchAttempts: 0 } : {}),
+      scheduledBaselineResetAt: baseline.scheduledBaselineResetAt,
+      scheduledBaselinePct: baseline.scheduledBaselinePct,
+      lastScheduleReason: rearmed ? "스케줄 예약됨" : "예약 취소됨 (수동)",
+      updatedAt: now,
+    };
+    delete next.dispatchNextAttemptAt;
+    delete next.lastDispatchError;
+    this.todos[index] = next;
+    this.saveTodos();
+    this.syncTodoStateToMarkdown();
+    return this.getTodo(next.id) || next;
   }
 
   public async clarifyTodo(
@@ -457,14 +631,103 @@ export class HubController {
     return this.getTodo(todo.id) || this.todos[index];
   }
 
+  public async approveTodo(
+    id: string,
+    options?: { tokenSnapshot?: any; executeNow?: boolean }
+  ): Promise<{ todo: HubTodoItem; approvedBrokerApprovals: number; task?: TaskEnvelope }> {
+    const index = this.todos.findIndex((t) => t.id === id || t.blockId === id);
+    if (index === -1) {
+      throw new Error(`Todo not found: ${id}`);
+    }
+    const todo = this.todos[index];
+    let approvedBrokerApprovals = 0;
+    let task: TaskEnvelope | undefined;
+
+    if (todo.linkedBrokerTaskId && this.broker) {
+      const listApprovalsFn = (this.broker as any).listApprovals;
+      const allApprovals = typeof listApprovalsFn === "function"
+        ? await listApprovalsFn.call(this.broker)
+        : (this.broker.getApprovals?.() ?? []);
+      const pendingApprovals = Array.isArray(allApprovals)
+        ? allApprovals.filter((approval: any) => approval?.taskId === todo.linkedBrokerTaskId)
+        : [];
+      for (const approval of pendingApprovals) {
+        if (approval?.id) {
+          await this.broker.approve(approval.id);
+          approvedBrokerApprovals++;
+        }
+      }
+      task = this.broker.getTask?.(todo.linkedBrokerTaskId);
+    }
+
+    const now = new Date().toISOString();
+    const updated: HubTodoItem = {
+      ...todo,
+      autoExecuteApproved: true,
+      updatedAt: now,
+    };
+
+    let shouldExecuteNow = false;
+    if (todo.status === "awaiting_approval") {
+      const proposals = task && this.broker
+        ? await this.broker.listProposals(task.id).catch(() => [])
+        : [];
+      const taskAlreadyCompleted = Boolean(
+        task && (
+          task.status === "completed"
+          || (proposals.length > 0 && task.status !== "awaiting_approval" && task.status !== "running" && task.status !== "created")
+        )
+      );
+      if (taskAlreadyCompleted) {
+        updated.status = "done";
+      } else {
+        updated.status = "ready";
+        updated.lastScheduleReason = "사용자 승인 완료";
+        shouldExecuteNow = Boolean(options?.executeNow);
+      }
+    }
+
+    this.todos[index] = updated;
+    this.saveTodos();
+    this.syncTodoStateToMarkdown();
+
+    if (shouldExecuteNow) {
+      const dispatched = await this.dispatchTodo(updated.id, {
+        tokenSnapshot: options?.tokenSnapshot,
+        executeNow: true,
+        approveExternalExecution: true,
+      });
+      return {
+        todo: dispatched.todo,
+        approvedBrokerApprovals,
+        task: dispatched.task ?? task,
+      };
+    }
+
+    return {
+      todo: this.getTodo(updated.id) || updated,
+      approvedBrokerApprovals,
+      task,
+    };
+  }
+
   public async dispatchTodo(
     id: string,
     options?: {
+      action?: "approve" | "dispatch";
       preferredProvider?: ProviderId;
       tokenSnapshot?: any;
       executeNow?: boolean;
+      asyncExecution?: boolean;
+      approveExternalExecution?: boolean;
     }
   ): Promise<{ todo: HubTodoItem; task?: TaskEnvelope; delegationEvent?: TaskEvent }> {
+    if (options?.action === "approve") {
+      return this.approveTodo(id, {
+        tokenSnapshot: options.tokenSnapshot,
+        executeNow: options.executeNow,
+      });
+    }
     const index = this.todos.findIndex((t) => t.id === id || t.blockId === id);
     if (index === -1) {
       throw new Error(`Todo not found: ${id}`);
@@ -480,8 +743,13 @@ export class HubController {
       throw new Error("Task requires clarification before dispatch. Please answer pending clarification questions first.");
     }
 
+    if (options?.executeNow && this.activeDispatches.has(todo.id)) {
+      throw new Error("Todo is already executing.");
+    }
+
     // Determine initial provider candidate
-    let provider: ProviderId = options?.preferredProvider || "openai.codex.app";
+    let provider: ProviderId = options?.preferredProvider
+      || (todo.preferredProvider && todo.preferredProvider !== "auto" ? todo.preferredProvider : "openai.codex.app");
 
     // Guard 2: Privacy Firewall (strictly_local MUST route to local engine)
     if (todo.privacyTier === "strictly_local") {
@@ -525,6 +793,13 @@ export class HubController {
       }
     }
 
+    const isCloudProvider = provider === "openai.codex.app" || provider.startsWith("google.antigravity");
+    if (options?.executeNow && isCloudProvider) {
+      if (todo.privacyTier === "strictly_local" || (!todo.autoExecuteApproved && !options.approveExternalExecution)) {
+        throw new Error("External cloud execution requires explicit user approval.");
+      }
+    }
+
     // Format category playbook context slice
     const playbook = this.playbookStore.getPlaybook(todo.category);
     let playbookSlice = "";
@@ -541,16 +816,54 @@ export class HubController {
       }
     }
 
+    const isResuming = Boolean(
+      todo.resumeProvider === provider
+      && (todo.resumeSessionId || todo.resumeWorktreePath || todo.resumePartialOutput)
+    );
+    let resumeContextSlice = "";
+    if (isResuming) {
+      const lines = [
+        "--- [이전 쿼터 중단 지점 이어하기] ---",
+        `이전 실행이 ${todo.interruptedByQuotaWindow === "weekly" ? "주간" : "5시간"} 쿼터 소진으로 중단되었습니다. 이미 완료된 작업은 반복하지 말고 이어서 완료하세요.`,
+      ];
+      if (todo.resumePartialOutput) {
+        lines.push(`이전 부분 출력:\n${todo.resumePartialOutput}`);
+      }
+      resumeContextSlice = `\n\n${lines.join("\n")}`;
+    }
+
     let task: TaskEnvelope | undefined;
     let delegationEvent: TaskEvent | undefined;
 
     if (this.broker) {
+      const hasValidResumeWorktree = Boolean(
+        isResuming
+        && todo.resumeWorktreePath
+        && fs.existsSync(todo.resumeWorktreePath)
+      );
+      const validGitWorkspace = todo.workspacePath && fs.existsSync(todo.workspacePath) && fs.existsSync(path.join(todo.workspacePath, ".git"))
+        ? todo.workspacePath
+        : undefined;
       task = await this.broker.createTask({
         title: todo.title,
-        goal: todo.rawText + playbookSlice,
+        goal: todo.rawText + playbookSlice + resumeContextSlice,
         originProvider: provider,
         recommendedProvider: provider,
-        privacy: todo.privacyTier === "strictly_local" ? "local" : "private",
+        ...(isResuming && todo.resumeSessionId ? { linkedConversationId: todo.resumeSessionId, linkedProvider: provider } : {}),
+        ...(hasValidResumeWorktree && todo.resumeWorktreePath && todo.resumeWorktreeBranch
+          ? {
+            workspacePath: todo.resumeBaseWorkspacePath || validGitWorkspace,
+            resumeIsolatedWorkspace: {
+              root: todo.resumeWorktreePath,
+              branch: todo.resumeWorktreeBranch,
+              basePath: todo.resumeBaseWorkspacePath || validGitWorkspace || todo.resumeWorktreePath,
+            },
+          }
+          : (validGitWorkspace ? { workspacePath: validGitWorkspace } : {})),
+        privacy: todo.privacyTier === "strictly_local"
+          ? "local"
+          : (options?.executeNow && isCloudProvider ? "external-approved" : "private"),
+        ...(options?.executeNow && isCloudProvider ? { budget: { allowApiSpend: true, maxParticipants: 2 } } : {}),
       });
 
       todo = {
@@ -558,16 +871,128 @@ export class HubController {
         linkedBrokerTaskId: task.id,
         assignedRoute: provider,
         status: "in_progress",
+        lastScheduleReason: options?.executeNow
+          ? (isResuming ? `${provider} 이어하기 실행 중` : `${provider} 실행 중`)
+          : todo.lastScheduleReason,
         updatedAt: new Date().toISOString(),
       };
+      delete todo.lastDispatchError;
+      this.todos[index] = todo;
+      this.saveTodos();
 
       if (options?.executeNow) {
-        delegationEvent = await this.broker.delegate({
-          taskId: task.id,
-          provider,
-          prompt: task.goal,
-          expectedRevision: task.revision,
-        });
+        const brokerRef = this.broker;
+        const createdTask = task;
+        this.activeDispatches.set(todo.id, provider);
+
+        const runDelegation = async () => {
+          try {
+            const event = await brokerRef.delegate({
+              taskId: createdTask.id,
+              provider,
+              prompt: createdTask.goal,
+              expectedRevision: createdTask.revision,
+            });
+            delegationEvent = event;
+            const proposals = await brokerRef.listProposals(createdTask.id);
+            const latestProposal = proposals[proposals.length - 1]?.content?.trim() || "";
+            const idx = this.todos.findIndex((t) => t.id === todo.id);
+            if (idx >= 0) {
+              const updated: HubTodoItem = {
+                ...this.todos[idx],
+                status: "done",
+                schedulePolicy: "manual",
+                lastScheduleReason: `${provider} 실행 완료`,
+                ...(latestProposal ? { executionSummary: latestProposal.slice(0, 500) } : {}),
+                updatedAt: new Date().toISOString(),
+              };
+              delete updated.lastDispatchError;
+              delete updated.dispatchNextAttemptAt;
+              delete updated.resumeProvider;
+              delete updated.resumeSessionId;
+              delete updated.resumeWorktreePath;
+              delete updated.resumeWorktreeBranch;
+              delete updated.resumeBaseWorkspacePath;
+              delete updated.resumePartialOutput;
+              delete updated.interruptedByQuotaWindow;
+              delete updated.quotaInterruptionCount;
+              this.todos[idx] = updated;
+              this.saveTodos();
+              this.syncTodoStateToMarkdown();
+            }
+            return event;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            const shared = getSharedHub();
+            const latestSnapshot = (await this.tokenStatusReader?.().catch(() => undefined)) ?? options?.tokenSnapshot;
+            const quotaCheck = shared?.classifyQuotaInterruption?.(message, provider, latestSnapshot, Date.now());
+            const idx = this.todos.findIndex((t) => t.id === todo.id);
+            if (idx >= 0) {
+              const current = this.todos[idx];
+              if (quotaCheck?.isQuotaExhausted && (current.quotaInterruptionCount ?? 0) < 5) {
+                const exhaustedWindow: "5h" | "weekly" = quotaCheck.exhaustedWindow === "weekly" ? "weekly" : "5h";
+                const windowLabel = exhaustedWindow === "weekly" ? "주간" : "5시간";
+                const partialSnippet = (err as any)?.partialText
+                  ? String((err as any).partialText).slice(-1000)
+                  : current.resumePartialOutput;
+                const nextTodo: HubTodoItem = {
+                  ...current,
+                  status: "ready",
+                  schedulePolicy: exhaustedWindow === "weekly" ? "next_weekly_reset" : "next_5h_reset",
+                  preferredProvider: provider as TodoPreferredProvider,
+                  autoExecuteApproved: true,
+                  scheduledBaselineResetAt: quotaCheck.baselineResetAt,
+                  scheduledBaselinePct: quotaCheck.baselinePct,
+                  interruptedByQuotaWindow: exhaustedWindow,
+                  quotaInterruptionCount: (current.quotaInterruptionCount ?? 0) + 1,
+                  resumeProvider: provider,
+                  resumeSessionId: (err as any)?.sessionId || current.resumeSessionId,
+                  resumeWorktreePath: (err as any)?.isolatedWorkspacePath || current.resumeWorktreePath,
+                  resumeWorktreeBranch: (err as any)?.isolatedWorkspaceBranch || current.resumeWorktreeBranch,
+                  resumeBaseWorkspacePath: (err as any)?.baseWorkspacePath || current.resumeBaseWorkspacePath,
+                  resumePartialOutput: partialSnippet,
+                  lastScheduleReason: `${windowLabel} 쿼터 소진 중단 — 다음 초기화 후 자동 이어하기 예약`,
+                  updatedAt: new Date().toISOString(),
+                };
+                delete nextTodo.dispatchNextAttemptAt;
+                delete nextTodo.lastDispatchError;
+                this.todos[idx] = nextTodo;
+                this.saveTodos();
+                this.syncTodoStateToMarkdown();
+              } else {
+                const isAuthError = /Authentication required|authentication timed out|로그인이 필요합니다|requires explicit/i.test(message);
+                const attempts = (current.dispatchAttempts ?? 0) + 1;
+                const backoffMs = Math.min(30 * 60_000, 60_000 * Math.pow(2, attempts - 1));
+                const pauseSchedule = isAuthError || attempts >= 3;
+                this.todos[idx] = {
+                  ...current,
+                  status: "ready",
+                  dispatchAttempts: attempts,
+                  ...(pauseSchedule ? { schedulePolicy: "manual" as const } : { dispatchNextAttemptAt: new Date(Date.now() + backoffMs).toISOString() }),
+                  lastDispatchError: message.slice(0, 300),
+                  lastScheduleReason: isAuthError
+                    ? "인증/권한 확인 필요 (예약 일시중지)"
+                    : pauseSchedule
+                      ? "실행 실패 3회로 예약 일시중지"
+                      : `실행 실패 (${attempts}/3) — 재시도 대기`,
+                  updatedAt: new Date().toISOString(),
+                };
+                this.saveTodos();
+                this.syncTodoStateToMarkdown();
+              }
+            }
+            throw err;
+          } finally {
+            this.activeDispatches.delete(todo.id);
+          }
+        };
+
+        if (options.asyncExecution) {
+          void runDelegation().catch(() => undefined);
+          return { todo: this.getTodo(todo.id) || todo, task };
+        }
+        await runDelegation();
+        todo = this.getTodo(todo.id) || todo;
       }
     } else {
       todo = {
@@ -576,10 +1001,9 @@ export class HubController {
         status: "in_progress",
         updatedAt: new Date().toISOString(),
       };
+      this.todos[index] = todo;
+      this.saveTodos();
     }
-
-    this.todos[index] = todo;
-    this.saveTodos();
 
     const config = this.configStore.getConfig();
     if (config.autoSyncMarkdown) {
@@ -597,5 +1021,86 @@ export class HubController {
     }
 
     return { todo, task, delegationEvent };
+  }
+
+  public async evaluateScheduledTodos(
+    tokenSnapshot: any,
+    nowMs = Date.now(),
+  ): Promise<Array<{ todoId: string; dispatched: boolean; provider?: string; reason: string }>> {
+    const config = this.configStore.getConfig();
+    if (config.autoDispatchEnabled === false || !this.broker) {
+      return [];
+    }
+    const shared = getSharedHub();
+    if (!shared?.evaluateTodoSchedule) {
+      return [];
+    }
+
+    const capabilities = await this.broker.discover();
+    const availableProviders = new Set(
+      capabilities.filter((cap) => cap.available).map((cap) => cap.provider)
+    );
+    const busyProviders = new Set<string>(this.activeDispatches.values());
+
+    const candidates = this.todos
+      .filter((t) => t.status === "ready" && t.schedulePolicy && t.schedulePolicy !== "manual")
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    const results: Array<{ todoId: string; dispatched: boolean; provider?: string; reason: string }> = [];
+    let metadataDirty = false;
+    const nowIso = new Date(nowMs).toISOString();
+
+    for (const candidate of candidates) {
+      const decision = shared.evaluateTodoSchedule(candidate, tokenSnapshot, {
+        nowMs,
+        availableProviders,
+        busyProviders,
+        autoDispatchEnabled: true,
+      });
+
+      const idx = this.todos.findIndex((t) => t.id === candidate.id);
+      if (idx >= 0) {
+        const current = this.todos[idx];
+        const reasonChanged = current.lastScheduleReason !== decision.reason;
+        const pauseChanged = Boolean(decision.pauseSchedule && current.schedulePolicy !== "manual");
+        if (reasonChanged || pauseChanged) {
+          this.todos[idx] = {
+            ...current,
+            lastScheduleEvalAt: nowIso,
+            lastScheduleReason: decision.reason,
+            ...(decision.pauseSchedule ? { schedulePolicy: "manual" as const } : {}),
+            updatedAt: nowIso,
+          };
+          metadataDirty = true;
+        }
+      }
+
+      if (decision.shouldDispatch && decision.resolvedProvider) {
+        busyProviders.add(decision.resolvedProvider);
+        if (metadataDirty) {
+          this.saveTodos();
+          metadataDirty = false;
+        }
+        try {
+          await this.dispatchTodo(candidate.id, {
+            preferredProvider: decision.resolvedProvider,
+            tokenSnapshot,
+            executeNow: true,
+            asyncExecution: true,
+            approveExternalExecution: candidate.autoExecuteApproved === true,
+          });
+          results.push({ todoId: candidate.id, dispatched: true, provider: decision.resolvedProvider, reason: decision.reason });
+        } catch (err) {
+          results.push({ todoId: candidate.id, dispatched: false, provider: decision.resolvedProvider, reason: err instanceof Error ? err.message : String(err) });
+        }
+      } else {
+        results.push({ todoId: candidate.id, dispatched: false, reason: decision.reason });
+      }
+    }
+
+    if (metadataDirty) {
+      this.saveTodos();
+    }
+    return results;
   }
 }

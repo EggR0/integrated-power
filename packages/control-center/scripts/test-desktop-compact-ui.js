@@ -47,7 +47,7 @@ const tokenStatus = {
 };
 const settings = {
   ok: true, revision: 1, initialized: true, source: "fixture", errors: [],
-  settings: { pollIntervalMs: 60000, notifyOnFull: true, prewarmModes: { antigravity: "click", opus: "click", codex: "click" }, notifications: Object.fromEntries(["antigravityGemini5h", "antigravityGeminiWeekly", "antigravityClaude5h", "antigravityClaudeWeekly", "chatgpt5h", "chatgptWeekly", "claude5h", "claudeWeekly"].map((key) => [key, true])) },
+  settings: { pollIntervalMs: 60000, notifyOnFull: true, prewarmModes: { antigravity: "click", opus: "click", codex: "click" }, weeklyPrewarmModes: { antigravity: "click", opus: "click", codex: "click" }, notifications: Object.fromEntries(["antigravityGemini5h", "antigravityGeminiWeekly", "antigravityClaude5h", "antigravityClaudeWeekly", "chatgpt5h", "chatgptWeekly", "claude5h", "claudeWeekly"].map((key) => [key, true])) },
 };
 const aiOpsSessions = [
   { session_id: "audit-4", native_id: "internal-audit-4", provider: "openai.codex.app", tool: "Codex Desktop", project_name: "Project Delta", model: "gpt-6-sol", audit_status: "reviewed", audit_eligible: false, last_activity_at: "2026-12-03T14:00:00Z", review_summary: { review_date: "2026-12-03", should_save: true, task_type: "coding", has_mistake: true, mistake: "초기 테스트를 누락했습니다.", prevention: "변경 후 해당 경로를 확인합니다.", knowledge: ["재현 경로를 먼저 고정합니다."] } },
@@ -112,6 +112,7 @@ const broker = http.createServer(async (request, response) => {
   if (url.pathname === "/__fixture/tokens/recover") { tokenFixtureMode = "zero"; response.writeHead(200).end("{}"); return; }
   if (url.pathname === "/__fixture/tokens/multi-split") { tokenFixtureMode = "multi-split"; response.writeHead(200).end("{}"); return; }
   if (url.pathname === "/__fixture/tokens/multi-same") { tokenFixtureMode = "multi-same"; response.writeHead(200).end("{}"); return; }
+  if (url.pathname === "/__fixture/tokens/refreshing") { tokenFixtureMode = "refreshing"; response.writeHead(200).end("{}"); return; }
   if (url.pathname === "/v1/tokens/status" && tokenFixtureMode === "failed") { response.writeHead(500).end(JSON.stringify({ ok: false, errors: ["fixture quota source failed"] })); return; }
   let body;
   if (request.method === "POST") {
@@ -154,7 +155,7 @@ const broker = http.createServer(async (request, response) => {
         lastSync: new Date().toISOString(),
       };
     }
-    result = { ok: true, forced: url.searchParams.has("force"), tokenStatus: payload };
+    result = { ok: true, forced: url.searchParams.has("force"), refreshing: tokenFixtureMode === "refreshing", tokenStatus: payload };
   }
   else if (url.pathname === "/v1/runs") result = { ok: true, runs: [], activeCount: 0, errors: [], source: "fixture" };
   else if (url.pathname === "/v1/metrics/local-llm") result = { ok: true, metrics: [], errors: [], source: "fixture" };
@@ -247,9 +248,10 @@ if(providerDetails)providerDetails.open=true;
 doc.getElementById("nav-tokens")?.click(); await waits(80); const recentPanel=doc.getElementById("ai-ops-recent-results"); const recentAudit={count:doc.getElementById("ai-ops-recent-count")?.textContent||"",projects:[...doc.querySelectorAll("#ai-ops-recent-results .ai-ops-recent-project")].map(e=>e.textContent),visibleText:recentPanel?.innerText||"",detailsCount:recentPanel?.querySelectorAll("details").length||0}; const recentDetail=recentPanel?.querySelector("details"); if(recentDetail) recentDetail.open=true; doc.getElementById("token-refresh-btn")?.click(); await waits(450); const recentDetailsPreserved=Boolean(doc.getElementById("ai-ops-recent-results")?.querySelector("details")?.open);
 const tokenView=doc.getElementById("view-tokens"); const providerGrid=doc.getElementById("provider-local")?.parentElement; const recentSection=tokenView?.querySelector(".ai-ops-recent-card"); const benchmark=tokenView?.querySelector(".local-metrics-card"); recentAudit.afterProviderGridBeforeBenchmark=Boolean(providerGrid?.classList.contains("token-providers-grid")&&providerGrid.contains(doc.getElementById("external-providers-host"))&&tokenView.contains(providerGrid)&&Boolean((providerGrid.closest("details") || providerGrid).compareDocumentPosition(recentSection)&4)&&recentSection?.nextElementSibling===doc.getElementById("workspace-tasks")&&Boolean(recentSection?.compareDocumentPosition(benchmark)&4));
 doc.getElementById("nav-tokens")?.click(); await waits(80); doc.getElementById("filter-tasks-active")?.click(); await waits(40); const activeAuditCount=doc.querySelectorAll("#ai-ops-sessions .ai-ops-session-card").length; doc.getElementById("filter-tasks-completed")?.click(); await waits(40); const completedAuditCount=doc.querySelectorAll("#ai-ops-sessions .ai-ops-session-card").length; const aiOpsFilterCounts={active:activeAuditCount,completed:completedAuditCount,activeLabel:doc.getElementById("ai-ops-sessions-count")?.textContent||""};
-doc.getElementById("nav-tokens")?.click(); await waits(80); doc.querySelector(".prewarm-mode-btn")?.click(); await waits(100); const actionButtons=[...doc.querySelectorAll("[data-prewarm-window]")]; const actionStates=actionButtons.map(button=>({model:button.dataset.prewarmWindow,disabled:button.disabled,title:button.title})); actionButtons.forEach(button=>button.click()); await waits(300); const legacyToast=doc.getElementById("toast")?.textContent||""; const codexCountdown=doc.getElementById("reset-codex-5h")?.textContent||"";
+doc.getElementById("nav-tokens")?.click(); await waits(80); doc.querySelector(".prewarm-mode-btn")?.click(); await waits(100); const actionButtons=[...doc.querySelectorAll("[data-prewarm-window]")]; const actionStates=actionButtons.map(button=>({model:button.dataset.prewarmWindow,windowId:button.dataset.windowId,disabled:button.disabled,title:button.title})); actionButtons.forEach(button=>button.click()); await waits(300); const legacyToast=doc.getElementById("toast")?.textContent||""; const codexCountdown=doc.getElementById("reset-codex-5h")?.textContent||"";
 frame.style.width="900px"; doc.getElementById("nav-tokens")?.click(); await waits(120);
 const wideLabels=[...doc.querySelectorAll(".provider-toggle,.provider-state-tag,.status-pill,.prewarm-action")].filter(e=>e.getClientRects().length).map(e=>{const range=doc.createRange();range.selectNodeContents(e);const lines=[...new Set([...range.getClientRects()].map(rect=>Math.round(rect.top)))];return {label:(e.innerText||"").trim(),overflow:e.tagName==="BUTTON"&&e.scrollWidth>e.clientWidth+1,lines};}).filter(item=>item.overflow||item.lines.length>1);
+const hideBtnAlignErrors=[...doc.querySelectorAll("#view-tokens .provider-toggle, #view-tokens .section-hide-btn")].filter(e=>e.getClientRects().length).flatMap(btn=>{const container=btn.closest("[data-section-block], .provider-card");if(!container)return[];const b=btn.getBoundingClientRect(),c=container.getBoundingClientRect();return (b.right < c.right - 28 || b.top > c.top + 32)?[{label:btn.textContent?.trim(),section:container.id||container.dataset.sectionBlock,bRight:Math.round(b.right),cRight:Math.round(c.right),bTop:Math.round(b.top),cTop:Math.round(c.top)}]:[];});
 const title=doc.getElementById("page-title"); const titleWordBreak=title?getComputedStyle(title).wordBreak:"";
 doc.getElementById("toast")?.style.setProperty("display","none");
 await fetch('http://127.0.0.1:${brokerPort}/__fixture/tokens/fail'); doc.getElementById("token-refresh-btn")?.click(); await waits(450);
@@ -279,7 +281,77 @@ for(const width of [199,160,120]){frame.style.width=width+"px"; await waits(80);
 frame.style.width="900px"; await waits(80);
 await fetch('http://127.0.0.1:${brokerPort}/__fixture/tokens/multi-same'); doc.getElementById("token-refresh-btn")?.click(); await waits(450);
 const multiSameHeaders=readAccountHeaders();
-document.title=JSON.stringify({results,quotaExpandedByDefault,legacyToast,actionStates,codexCountdown,wideLabels,titleWordBreak,failedQuota,recoveredQuota,multiSplitHeaders,multiSplitWideLabels,multiSplitCompact,multiSameHeaders,recentAudit,recentDetailsPreserved,aiOpsFilterCounts});})();</script></body></html>`;
+await fetch('http://127.0.0.1:${brokerPort}/__fixture/tokens/refreshing'); doc.getElementById("token-refresh-btn")?.click(); await waits(450);
+const refreshingBanner={lastUpdated:doc.getElementById("token-last-updated")?.textContent||"",codexLabel:doc.getElementById("label-codex-5h")?.textContent||""};
+const viewTokensEl=doc.getElementById("view-tokens");
+const tokenDetailsIsFirst=viewTokensEl?.firstElementChild?.id==="token-details";
+const agyToggle=doc.querySelector('#provider-antigravity .provider-toggle[data-provider="antigravity"]');
+const toggleLabel=agyToggle?.textContent?.trim()||"";
+agyToggle?.click(); await waits(40);
+const agyHidden=doc.getElementById("provider-antigravity")?.style.display==="none";
+const restoreProviderChip=doc.querySelector('#hidden-panels-bar [data-restore-provider="antigravity"]');
+const hasRestoreProviderChip=Boolean(restoreProviderChip);
+restoreProviderChip?.click(); await waits(40);
+const agyRestored=doc.getElementById("provider-antigravity")?.style.display!=="none";
+doc.querySelector('[data-hide-section="home-actions"]')?.click(); await waits(40);
+const homeActionsHidden=doc.getElementById("section-home-actions")?.style.display==="none";
+const restoreSectionChip=doc.querySelector('#hidden-panels-bar [data-restore-section="home-actions"]');
+const hasRestoreSectionChip=Boolean(restoreSectionChip);
+restoreSectionChip?.click(); await waits(40);
+const homeActionsRestored=doc.getElementById("section-home-actions")?.style.display!=="none";
+doc.querySelector('#provider-antigravity .prewarm-settings-btn')?.click(); await waits(60);
+const modalText=doc.getElementById("prewarm-modal-body")?.innerText||"";
+const modalHasArgon=modalText.includes("Argon");
+const modalHas5hAndWeekly=modalText.includes("5시간")&&modalText.includes("주간");
+const weeklyOnceBtn=doc.querySelector('#prewarm-modal-body [data-prewarm-model="antigravity"][data-prewarm-window-mode="weekly"][data-prewarm-mode="once"]');
+weeklyOnceBtn?.click(); await waits(80);
+const weeklyOnceActive=doc.querySelector('#prewarm-modal-body [data-prewarm-model="antigravity"][data-prewarm-window-mode="weekly"][data-prewarm-mode="once"]')?.classList.contains("active")||false;
+const fiveHourStillClick=doc.querySelector('#prewarm-modal-body [data-prewarm-model="antigravity"][data-prewarm-window-mode="5h"][data-prewarm-mode="click"]')?.classList.contains("active")||false;
+doc.getElementById("btn-close-prewarm-modal")?.click(); await waits(40);
+const layoutAndPrewarm={tokenDetailsIsFirst,toggleLabel,agyHidden,hasRestoreProviderChip,agyRestored,homeActionsHidden,hasRestoreSectionChip,homeActionsRestored,modalHasArgon,modalHas5hAndWeekly,weeklyOnceActive,fiveHourStillClick};
+const scheduleBarChecks={policy:Boolean(doc.getElementById("task-schedule-policy")),provider:Boolean(doc.getElementById("task-schedule-provider")),autoApprove:Boolean(doc.getElementById("task-schedule-auto-approve")),skipAnalysis:Boolean(doc.getElementById("task-schedule-skip-analysis")),topRestartBtnInBadge:Boolean(doc.querySelector(".connection-badge #broker-restart-btn")),topRestartHiddenOnline:doc.getElementById("broker-restart-btn")?.hidden===true,settingsRestartBtn:Boolean(doc.getElementById("settings-broker-restart-btn"))};
+const viewTokens=doc.getElementById("view-tokens");
+const viewTokensStyle=viewTokens?getComputedStyle(viewTokens):null;
+const tokenScrollbarHidden=Boolean(viewTokensStyle && viewTokensStyle.overflowX==="hidden" && viewTokensStyle.scrollbarWidth==="none");
+const gridEl=doc.querySelector("#view-tokens .token-providers-grid");
+const editBtnRemoved=!doc.getElementById("token-layout-edit-btn");
+const resetBtn=doc.getElementById("token-layout-reset-btn");
+const defaultClean=Boolean(editBtnRemoved && !gridEl?.classList.contains("has-free-layout") && !gridEl?.classList.contains("is-grid-dragging") && resetBtn?.hidden===true && gridEl?.querySelectorAll(".card-resize-handle").length>=12);
+const agyCard=doc.getElementById("provider-antigravity");
+const seHandle=agyCard?.querySelector(".card-resize-handle.resize-se");
+const handleRect=seHandle?.getBoundingClientRect();
+const beforeCol=agyCard?.style.gridColumn||"";
+let noDragScrollDuringResize=false;
+if(seHandle && handleRect){
+  seHandle.dispatchEvent(new doc.defaultView.PointerEvent("pointerdown",{bubbles:true,button:0,clientX:handleRect.left+4,clientY:handleRect.top+4,pointerId:1}));
+  doc.defaultView.dispatchEvent(new doc.defaultView.PointerEvent("pointermove",{bubbles:true,clientX:handleRect.left+160,clientY:handleRect.top+80,pointerId:1}));
+  noDragScrollDuringResize=Boolean(gridEl?.classList.contains("has-free-layout") && gridEl?.classList.contains("is-grid-dragging") && gridEl.scrollWidth<=gridEl.clientWidth+1 && viewTokens && viewTokens.scrollWidth<=viewTokens.clientWidth+1);
+  doc.defaultView.dispatchEvent(new doc.defaultView.PointerEvent("pointerup",{bubbles:true,clientX:handleRect.left+160,clientY:handleRect.top+80,pointerId:1}));
+  await waits(60);
+}
+const afterCol=agyCard?.style.gridColumn||"";
+const agyModels=agyCard?.querySelector(".provider-models");
+const cardScrollbarHidden=Boolean(agyModels && getComputedStyle(agyModels).scrollbarWidth==="none");
+const persistedAfterResize=Boolean(gridEl?.classList.contains("has-free-layout") && !gridEl?.classList.contains("is-grid-dragging") && resetBtn?.hidden===false && afterCol!==beforeCol && doc.defaultView.localStorage.getItem("ip_token_grid_layout"));
+const headerEl=agyCard?.querySelector(".provider-header");
+const headerRect=headerEl?.getBoundingClientRect();
+const beforeDragCol=agyCard?.style.gridColumn||"";
+const beforeDragRow=agyCard?.style.gridRow||"";
+let noDragScrollDuringMove=false;
+if(headerEl && headerRect){
+  headerEl.dispatchEvent(new doc.defaultView.PointerEvent("pointerdown",{bubbles:true,button:0,clientX:headerRect.left+12,clientY:headerRect.top+12,pointerId:2}));
+  doc.defaultView.dispatchEvent(new doc.defaultView.PointerEvent("pointermove",{bubbles:true,clientX:headerRect.left+160,clientY:headerRect.top+60,pointerId:2}));
+  noDragScrollDuringMove=Boolean(gridEl?.classList.contains("has-free-layout") && gridEl?.classList.contains("is-grid-dragging") && gridEl.scrollWidth<=gridEl.clientWidth+1 && viewTokens && viewTokens.scrollWidth<=viewTokens.clientWidth+1);
+  doc.defaultView.dispatchEvent(new doc.defaultView.PointerEvent("pointerup",{bubbles:true,clientX:headerRect.left+160,clientY:headerRect.top+60,pointerId:2}));
+  await waits(60);
+}
+const afterDragCol=agyCard?.style.gridColumn||"";
+const afterDragRow=agyCard?.style.gridRow||"";
+const movedDirectly=Boolean((afterDragCol!==beforeDragCol || afterDragRow!==beforeDragRow) && !gridEl?.classList.contains("is-grid-dragging"));
+resetBtn?.click(); await waits(40);
+const resetCleared=Boolean(!gridEl?.classList.contains("has-free-layout") && !gridEl?.classList.contains("is-grid-dragging") && resetBtn?.hidden===true && !doc.defaultView.localStorage.getItem("ip_token_grid_layout") && !agyCard?.style.gridColumn);
+const freeGridChecks={tokenScrollbarHidden,defaultClean,noDragScrollDuringResize,cardScrollbarHidden,beforeCol,afterCol,persistedAfterResize,noDragScrollDuringMove,movedDirectly,resetCleared};
+document.title=JSON.stringify({results,quotaExpandedByDefault,legacyToast,actionStates,codexCountdown,wideLabels,hideBtnAlignErrors,titleWordBreak,failedQuota,recoveredQuota,multiSplitHeaders,multiSplitWideLabels,multiSplitCompact,multiSameHeaders,refreshingBanner,recentAudit,recentDetailsPreserved,aiOpsFilterCounts,layoutAndPrewarm,scheduleBarChecks,freeGridChecks});})();</script></body></html>`;
     const launcher = [
       "--headless=new", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files", "--no-first-run",
       "--disable-default-apps", "--disable-background-networking", "--password-store=basic", "--window-size=900,1000", "--virtual-time-budget=8000", "--run-all-compositor-stages-before-draw", "--dump-dom", `--user-data-dir=${temp}`,
@@ -292,7 +364,7 @@ document.title=JSON.stringify({results,quotaExpandedByDefault,legacyToast,action
     const dom = await captureDom(launcher);
     const raw = dom.match(/<title>(.*?)<\/title>/s)?.[1];
     assert(raw, "Chromium returned no desktop layout report.");
-    const { results: report, quotaExpandedByDefault, legacyToast, actionStates, codexCountdown, wideLabels, titleWordBreak, failedQuota, recoveredQuota, multiSplitHeaders, multiSplitWideLabels, multiSplitCompact, multiSameHeaders, recentAudit, recentDetailsPreserved, aiOpsFilterCounts } = JSON.parse(raw.replaceAll("&quot;", '"').replaceAll("&amp;", "&"));
+    const { results: report, quotaExpandedByDefault, legacyToast, actionStates, codexCountdown, wideLabels, hideBtnAlignErrors, titleWordBreak, failedQuota, recoveredQuota, multiSplitHeaders, multiSplitWideLabels, multiSplitCompact, multiSameHeaders, refreshingBanner, recentAudit, recentDetailsPreserved, aiOpsFilterCounts, layoutAndPrewarm, scheduleBarChecks, freeGridChecks } = JSON.parse(raw.replaceAll("&quot;", '"').replaceAll("&amp;", "&"));
     assert.equal(report.length, 12, "both primary tabs must be measured closed and expanded at all three widths");
     assert.equal(quotaExpandedByDefault, true, "provider quota details must be expanded when the combined screen first loads");
     for (const item of report) {
@@ -329,12 +401,14 @@ document.title=JSON.stringify({results,quotaExpandedByDefault,legacyToast,action
         assert(gauge.background.includes("linear-gradient") && (gauge.background.match(/rgba\(255, 255, 255, 0\.55\)/g) || []).length === (segments - 1) * 2, `desktop gauge ${index} computed gradient must retain the shared ${segments}-segment positions`);
       }
     }
-    assert.equal(actionStates.length, 4, `desktop must render a separate trigger button for each canonical model: ${JSON.stringify(actionStates)}`);
-    assert.deepEqual(actionStates.map((button) => button.model).sort(), ["antigravity", "argon", "codex", "opus"]);
+    assert.equal(actionStates.length, 7, `desktop must render separate 5h and weekly trigger buttons for canonical models: ${JSON.stringify(actionStates)}`);
+    assert.deepEqual(actionStates.map((button) => button.windowId).sort(), ["argon-weekly", "codex-5h", "codex-weekly", "gemini-5h", "gemini-weekly", "opus-5h", "opus-weekly"]);
+    assert.deepEqual(actionStates.map((button) => button.model).sort(), ["antigravity", "antigravity", "argon", "codex", "codex", "opus", "opus"]);
     assert(actionStates.every((button) => !button.disabled && button.title.includes("확인되지 않습니다")), `Ready model action buttons must be enabled with truthful titles: ${JSON.stringify(actionStates)}`);
-    assert.deepEqual(prewarmRequests.map((request) => request.model).sort(), ["antigravity", "argon", "codex", "opus"], "mode selection must not trigger prewarm; each separate action button must call its model through the fake broker");
+    assert.deepEqual(prewarmRequests.map((request) => `${request.model}:${request.window || "5h"}`).sort(), ["antigravity:5h", "antigravity:weekly", "argon:weekly", "codex:5h", "codex:weekly", "opus:5h", "opus:weekly"], "mode selection must not trigger prewarm; each 5h and weekly action button must call its model+window through the fake broker");
     assert(codexCountdown.includes("Ready") || codexCountdown.includes("Refreshes in"), `ChatGPT 5h countdown/status element must be restored: ${codexCountdown}`);
     assert.equal(wideLabels.length, 0, `provider controls and status labels must remain single-line at the normal 900px desktop viewport: ${JSON.stringify(wideLabels)}`);
+    assert.equal(hideBtnAlignErrors.length, 0, `all 숨기기 buttons must align to the top-right of their card/section: ${JSON.stringify(hideBtnAlignErrors)}`);
     assert.equal(titleWordBreak, "keep-all", "Korean token heading must wrap between words, not split Korean words");
     assert(legacyToast.includes("구형 브로커가 요청을 접수했습니다") && legacyToast.includes("확인되지 않습니다"), `legacy prewarm response must be acknowledged without claiming execution: ${legacyToast}`);
     assert(!failedQuota.label.includes("100%") && !failedQuota.label.includes("100.00%"), `quota HTTP 500 must not retain a fresh-looking prior percentage: ${JSON.stringify(failedQuota)}`);
@@ -366,6 +440,29 @@ document.title=JSON.stringify({results,quotaExpandedByDefault,legacyToast,action
     assert.equal(multiSameHeaders.slot2Pill, "idle@example.com", `inactive saved account must fill slot 2: ${JSON.stringify(multiSameHeaders)}`);
     assert.equal(multiSameHeaders.slot2State, "연결됨", `inactive saved account must display 연결됨: ${JSON.stringify(multiSameHeaders)}`);
     assert(!multiSameHeaders.slot2Class.includes("online"), `inactive saved account must not be marked online: ${JSON.stringify(multiSameHeaders)}`);
+    assert(refreshingBanner.lastUpdated.includes("갱신 중"), `SWR refreshing response must display 갱신 중 status: ${JSON.stringify(refreshingBanner)}`);
+    assert(refreshingBanner.codexLabel.includes("100"), `SWR refreshing response must keep token percentages visible: ${JSON.stringify(refreshingBanner)}`);
+    assert.equal(layoutAndPrewarm.tokenDetailsIsFirst, true, "쿼터 상세 보기 (#token-details) must be the first child of #view-tokens");
+    assert.equal(layoutAndPrewarm.toggleLabel, "숨기기", "provider card toggle button must read 숨기기");
+    assert.equal(layoutAndPrewarm.agyHidden, true, "clicking 숨기기 must hide the provider card");
+    assert.equal(layoutAndPrewarm.hasRestoreProviderChip, true, "hiding a provider card must render a restore chip in #hidden-panels-bar");
+    assert.equal(layoutAndPrewarm.agyRestored, true, "clicking the restore chip must restore the provider card");
+    assert.equal(layoutAndPrewarm.homeActionsHidden, true, "clicking section hide button must hide the section");
+    assert.equal(layoutAndPrewarm.hasRestoreSectionChip, true, "hiding a section must render a restore chip in #hidden-panels-bar");
+    assert.equal(layoutAndPrewarm.homeActionsRestored, true, "clicking the section restore chip must restore the section");
+    assert.equal(layoutAndPrewarm.modalHasArgon, false, "prewarm settings modal must not include Argon 4");
+    assert.equal(layoutAndPrewarm.modalHas5hAndWeekly, true, "prewarm settings modal must show separate 5시간 and 주간 controls");
+    assert.equal(layoutAndPrewarm.weeklyOnceActive, true, "clicking weekly Once must activate weekly Once");
+    assert.equal(layoutAndPrewarm.fiveHourStillClick, true, "changing weekly prewarm mode must keep 5h mode independent");
+    assert.deepStrictEqual(scheduleBarChecks, { policy: true, provider: true, autoApprove: true, skipAnalysis: true, topRestartBtnInBadge: true, topRestartHiddenOnline: true, settingsRestartBtn: true }, "task schedule bar and broker restart controls must all be present and hidden when online");
+    assert.equal(freeGridChecks.tokenScrollbarHidden, true, "#view-tokens must suppress horizontal overflow and visible scrollbars");
+    assert.equal(freeGridChecks.defaultClean, true, "free-grid token canvas must have no edit button, no active drag state, hidden reset button, and always-ready resize handles");
+    assert.equal(freeGridChecks.noDragScrollDuringResize, true, "resizing a token card must enable free-grid immediately and keep zero horizontal scroll overflow");
+    assert.equal(freeGridChecks.cardScrollbarHidden, true, "resized token card .provider-models must hide scrollbars");
+    assert.equal(freeGridChecks.persistedAfterResize, true, "direct resizing a token card must persist ip_token_grid_layout and reveal reset button");
+    assert.equal(freeGridChecks.noDragScrollDuringMove, true, "dragging a token card header must keep zero horizontal scroll overflow");
+    assert.equal(freeGridChecks.movedDirectly, true, "direct dragging a token card header must move card on grid without an edit mode toggle");
+    assert.equal(freeGridChecks.resetCleared, true, "clicking 배치 초기화 must clear custom grid layout and storage");
     console.log(JSON.stringify({ checks: report.length, widths: [199, 160, 120], tabs, violations: 0 }));
   } finally {
     await Promise.all([new Promise((resolve) => broker.close(resolve)), new Promise((resolve) => web.close(resolve))]);
