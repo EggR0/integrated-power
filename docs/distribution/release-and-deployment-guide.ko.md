@@ -206,3 +206,16 @@ npx ovsx show EggR0.integrated-power
 5. **GitHub Release 생성 시 VSIX 첨부**:
    - `gh release create <tag> .\packages\vscode-extension\integrated-power-<version>.vsix` 명령을 통해 VSIX 바이너리를 Release에 첨부하십시오.
    - 애셋이 첨부되어 있으면 CI가 pnpm 의존성 다운로드와 TypeScript 컴파일 과정을 거치지 않고 검증된 VSIX를 20초 만에 바로 다운로드하여 Open VSX로 전송합니다.
+
+---
+
+## 8. 자동 업데이트 서명 및 GitHub Secret 설정 (IPCC)
+
+`packages/control-center` 및 `integrated-power-control-center`는 Tauri v2 공식 `tauri-plugin-updater`를 사용합니다.
+
+- **공개키 (`pubkey`)**: `src-tauri/tauri.conf.json`의 `plugins.updater.pubkey`에 포함됩니다.
+- **업데이트 엔드포인트**: `https://github.com/EggR0/integrated-power-control-center/releases/latest/download/latest.json`
+- **GitHub Actions Secret** (`EggR0/integrated-power-control-center` 저장소 Settings → Secrets and variables → Actions):
+  - `TAURI_SIGNING_PRIVATE_KEY`: `%USERPROFILE%\.tauri\integrated-power-updater.key` 파일 내용 전체
+  - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: 키 생성 시 비밀번호를 비웠으면 빈 문자열(`""`)
+- 태그(`v*`) 푸시 시 `release.yml`이 `includeUpdaterJson: true` 옵션으로 서명된 NSIS 설치 파일(`.exe`, `.sig`)과 `latest.json`을 함께 릴리스합니다.

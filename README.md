@@ -8,8 +8,8 @@ Integrated Power는 AI 사용량과 리셋 시간, 로컬 GPU 상태, 에이전�
 
 | 제품 | 시작하기 |
 | --- | --- |
-| **IP · Antigravity IDE / VS Code 확장** | [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power)에서 `EggR0.integrated-power`를 설치하거나 [v0.17.0 VSIX](https://github.com/EggR0/integrated-power/releases/download/v0.17.0/integrated-power-0.17.0.vsix)를 받습니다. |
-| **IPCC · 독립 데스크톱 관제 센터** | [IPCC v0.17.0 릴리스](https://github.com/EggR0/integrated-power-control-center/releases/tag/v0.17.0)에서 Windows x64 설치 파일을 받습니다. 설치 후 IDE 없이 실행할 수 있습니다. |
+| **IP · Antigravity IDE / VS Code 확장** | [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power)에서 `EggR0.integrated-power`를 설치하거나 [v0.17.1 VSIX](https://github.com/EggR0/integrated-power/releases/download/v0.17.1/integrated-power-0.17.1.vsix)를 받습니다. |
+| **IPCC · 독립 데스크톱 관제 센터** | [IPCC v0.17.1 릴리스](https://github.com/EggR0/integrated-power-control-center/releases/tag/v0.17.1)에서 Windows x64 설치 파일을 받습니다. 설치 후 IDE 없이 실행할 수 있습니다. |
 
 ## IDE 확장 빠른 시작
 
@@ -20,13 +20,13 @@ Integrated Power는 AI 사용량과 리셋 시간, 로컬 GPU 상태, 에이전�
 VSIX를 직접 설치할 때는 제품별 CLI를 사용합니다. Antigravity IDE의 Windows 예시는 아래와 같습니다.
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Antigravity IDE\bin\antigravity-ide.cmd" --install-extension .\integrated-power-0.17.0.vsix
+& "$env:LOCALAPPDATA\Programs\Antigravity IDE\bin\antigravity-ide.cmd" --install-extension .\integrated-power-0.17.1.vsix
 ```
 
 VS Code CLI가 설치되어 있으면 다음 명령을 사용할 수 있습니다.
 
 ```text
-code --install-extension integrated-power-0.17.0.vsix
+code --install-extension integrated-power-0.17.1.vsix
 ```
 
 ## 쿼터와 prewarm
@@ -48,7 +48,7 @@ code --install-extension integrated-power-0.17.0.vsix
 
 ## 소스와 문서
 
-- 소스 버전 **0.17.0** · IP [확장 소스](packages/vscode-extension) · IPCC [앱 소스](packages/control-center) · [독립 IPCC 저장소](https://github.com/EggR0/integrated-power-control-center)
+- 소스 버전 **0.17.1** · IP [확장 소스](packages/vscode-extension) · IPCC [앱 소스](packages/control-center) · [독립 IPCC 저장소](https://github.com/EggR0/integrated-power-control-center)
 - [변경 이력](CHANGELOG.md) · [릴리스 가이드](docs/distribution/release-and-deployment-guide.ko.md) · [지원](SUPPORT.md)
 - [브로커와 클라이언트](docs/reference/cross-platform-broker-ipcc.ko.md) · [Google Drive 연결](docs/guides/google-drive-mcp-setup.ko.md) · [저장소 옵션](docs/guides/storage-backends.ko.md)
 - [PolyForm Strict License 1.0.0](LICENSE) · [상업용 라이선스 문의](COMMERCIAL-LICENSING.md)

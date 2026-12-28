@@ -3,21 +3,21 @@
 [![Open VSX](https://img.shields.io/open-vsx/v/EggR0/integrated-power?label=Open%20VSX)](https://open-vsx.org/extension/EggR0/integrated-power)
 [![GitHub Release](https://img.shields.io/github/v/release/EggR0/integrated-power?label=GitHub%20Release)](https://github.com/EggR0/integrated-power/releases/latest)
 
-Antigravity IDE와 VS Code에서 AI 사용량과 리셋 시간, GPU 상태 및 작업 큐를 확인하는 확장입니다. 확장 ID는 `EggR0.integrated-power`이며 현재 소스 버전은 **0.17.0**입니다.
+Antigravity IDE와 VS Code에서 AI 사용량과 리셋 시간, GPU 상태 및 작업 큐를 확인하는 확장입니다. 확장 ID는 `EggR0.integrated-power`이며 현재 소스 버전은 **0.17.1**입니다.
 
 ## 설치와 연결
 
-1. [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power)에서 설치하거나 [v0.17.0 VSIX](https://github.com/EggR0/integrated-power/releases/download/v0.17.0/integrated-power-0.17.0.vsix)를 받습니다.
+1. [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power)에서 설치하거나 [v0.17.1 VSIX](https://github.com/EggR0/integrated-power/releases/download/v0.17.1/integrated-power-0.17.1.vsix)를 받습니다.
 2. IDE 액티비티 바에서 **Integrated Power**를 엽니다.
 3. 명령 팔레트에서 **Integrated Power: Run First-Run Setup**으로 연결을 점검합니다. 제공자와 저장소 설정은 **Integrated Power: Open Configuration Center**에서 관리합니다.
 
 Antigravity IDE에서 VSIX를 직접 설치하는 Windows 명령은 다음과 같습니다.
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Antigravity IDE\bin\antigravity-ide.cmd" --install-extension .\integrated-power-0.17.0.vsix
+& "$env:LOCALAPPDATA\Programs\Antigravity IDE\bin\antigravity-ide.cmd" --install-extension .\integrated-power-0.17.1.vsix
 ```
 
-VS Code에서는 `code --install-extension integrated-power-0.17.0.vsix`를 사용합니다. Windows에서 Antigravity IDE용 CLI 경로는 `%LOCALAPPDATA%\Programs\Antigravity IDE\bin\antigravity-ide.cmd`입니다. `%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe`는 별도 데스크톱 앱을 엽니다.
+VS Code에서는 `code --install-extension integrated-power-0.17.1.vsix`를 사용합니다. Windows에서 Antigravity IDE용 CLI 경로는 `%LOCALAPPDATA%\Programs\Antigravity IDE\bin\antigravity-ide.cmd`입니다. `%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe`는 별도 데스크톱 앱을 엽니다.
 
 ## 쿼터와 prewarm
 

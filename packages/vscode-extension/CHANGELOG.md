@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.17.1] - 2026-12-28
+
+### Fixed & Hardened
+
+- **Protected Antigravity Credential Vault & Permanent Argon 4 Removal (`packages/vscode-extension`, `packages/control-center`)**:
+  - Isolated IP-verified Antigravity OAuth credentials under `integrated-power:agy:<email>` so Antigravity 2.0 (`gemini:antigravity-unified`) / IDE updates and legacy `oauthToken` rows cannot overwrite or cross-contaminate quota tokens; permanently removed retired Argon 4 UI blocks.
+- **Real-Time IDE & Antigravity 2.0 Login-Switch Tracking (`packages/vscode-extension`, `packages/control-center`)**:
+  - Added `gemini:antigravity-unified` and `gemini:antigravity-ide` credential tracking, `state.vscdb-wal` / `app_storage.json` mtime fingerprinting, and 5s-throttled focus/visibility refresh in IPCC UI.
+- **Isolated `agy.exe 1.6.4` Prewarm & Fail-Stop (`packages/vscode-extension/src/broker`)**:
+  - Isolated `agy.exe 1.6.4` multi-account prewarm (`integrated-power:agy:<email>`, `antigravity-oauth-token-unified`, `AGY_UNIFIED_LOGINS=0`, `AGY_ENABLE_SHARED_SERVER=0`, `--no-server`), added `invalid model selection` single refresh retry, and stopped failed automatic prewarm for the current quota window without exponential backoff.
+- **Codex CLI `0.180+` Prewarm Compatibility (`packages/vscode-extension/src/broker`)**:
+  - Removed deprecated `--disable skills` and `-c` overrides in favor of `--effort` / `--color never`, removed 500ms/8s false-positive timers (45s timeout), added one-shot unknown-flag & invalid-model fallbacks, and sorted `OpenAI\Codex\bin` binaries by newest `mtimeMs`.
+- **IPCC Tauri v2 Auto-Updater & Enhanced System Tray (`packages/control-center`, `integrated-power-control-center`)**:
+  - Enabled signed GitHub Releases `latest.json` auto-update (`tauri-plugin-updater`), Settings check/install UI, and tray menu actions.
+
 ## [0.17.0] - 2026-12-27
 
 ### Added & Changed

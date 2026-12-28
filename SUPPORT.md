@@ -3,7 +3,7 @@
 ## Supported environment
 
 Integrated Power supports Antigravity IDE and VS Code (1.80 or later). The
-extension ID is `EggR0.integrated-power`. The 0.17.0 source manifest is in
+extension ID is `EggR0.integrated-power`. The 0.17.1 source manifest is in
 `packages/vscode-extension/package.json`. Download the VSIX from [GitHub Releases](https://github.com/EggR0/integrated-power/releases) or install it from [Open VSX](https://open-vsx.org/extension/EggR0/integrated-power).
 
 ## Before requesting help

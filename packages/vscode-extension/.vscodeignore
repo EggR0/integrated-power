@@ -10,6 +10,7 @@ scripts/make-quota-golden.js
 scripts/quota-golden.js
 scripts/verify-*.js
 node_modules/
+node_modules.*
 out/**/*.map
 out/test/
 out/**

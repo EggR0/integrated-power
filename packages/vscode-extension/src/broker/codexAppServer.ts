@@ -461,11 +461,18 @@ export function findCodexCliSync(): string | undefined {
     const codexBinRoot = path.join(local, "OpenAI", "Codex", "bin");
     if (fs.existsSync(codexBinRoot)) {
       try {
-        const subdirs = fs.readdirSync(codexBinRoot);
-        for (const sub of subdirs) {
-          const exe = path.join(codexBinRoot, sub, "codex.exe");
-          if (fs.existsSync(exe)) return exe;
-        }
+        const candidates = fs.readdirSync(codexBinRoot)
+          .map((sub) => path.join(codexBinRoot, sub, "codex.exe"))
+          .filter((exe) => fs.existsSync(exe))
+          .map((exe) => {
+            try {
+              return { exe, mtimeMs: fs.statSync(exe).mtimeMs };
+            } catch {
+              return { exe, mtimeMs: 0 };
+            }
+          })
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        if (candidates[0]?.exe) return candidates[0].exe;
       } catch {}
     }
 

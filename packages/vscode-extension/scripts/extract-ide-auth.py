@@ -140,6 +140,33 @@ def extract_email_from_value(raw_value):
     return None
 
 
+def extract_google_antigravity_email(raw_value):
+    if not raw_value:
+        return None
+    try:
+        text = raw_value.decode('utf-8', errors='ignore') if isinstance(raw_value, bytes) else str(raw_value)
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
+        storage = data.get('antigravity-storage')
+        if isinstance(storage, str):
+            try:
+                storage = json.loads(storage)
+            except Exception:
+                storage = None
+        containers = [c for c in (storage, data) if isinstance(c, dict)]
+        for container in containers:
+            for key in ('agy.onboarding.lastLoginUsername', 'jetski.onboarding.lastLoginUsername'):
+                val = container.get(key)
+                if isinstance(val, str):
+                    m = EMAIL_RE.search(val.strip().strip('"').strip("'"))
+                    if m:
+                        return m.group(0)
+    except Exception:
+        pass
+    return None
+
+
 def extract_agy2_email(app_storage_path=None):
     path = app_storage_path or os.path.expandvars(r'%APPDATA%\Antigravity\app_storage.json')
     if not path or not os.path.exists(path):
@@ -166,6 +193,7 @@ def extract_auth(ide_db_path=None, app_storage_path=None):
     agy2_email = extract_agy2_email(app_storage_path)
 
     email = None
+    ide_source = None
     access_token = None
     refresh_token = None
 
@@ -178,13 +206,24 @@ def extract_auth(ide_db_path=None, app_storage_path=None):
                 con = sqlite3.connect(db)
             cur = con.cursor()
 
-            # 1. userStatus -> extract email via protobuf + recursive base64 parser
-            cur.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.userStatus'")
+            # 1. google.google-antigravity (IDE 2.x authoritative storage)
+            cur.execute("SELECT value FROM ItemTable WHERE key = 'google.google-antigravity'")
             r = cur.fetchone()
             if r and r[0]:
-                email = extract_email_from_value(r[0])
+                email = extract_google_antigravity_email(r[0])
+                if email:
+                    ide_source = 'google.google-antigravity'
 
-            # 1b. Onboarding username fallback in state.vscdb
+            # 2. userStatus -> extract email via protobuf + recursive base64 parser (legacy 1.x fallback)
+            if not email:
+                cur.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.userStatus'")
+                r = cur.fetchone()
+                if r and r[0]:
+                    email = extract_email_from_value(r[0])
+                    if email:
+                        ide_source = 'antigravity-ide-db'
+
+            # 2b. Onboarding username fallback in state.vscdb
             if not email:
                 for key in ('jetski.onboarding.lastLoginUsername', 'agy.onboarding.lastLoginUsername'):
                     cur.execute("SELECT value FROM ItemTable WHERE key = ?", (key,))
@@ -194,23 +233,25 @@ def extract_auth(ide_db_path=None, app_storage_path=None):
                         m = EMAIL_RE.search(val.strip().strip('"').strip("'"))
                         if m:
                             email = m.group(0)
+                            ide_source = 'antigravity-ide-db'
                             break
 
-            # 2. oauthToken -> extract access_token and refresh_token
-            cur.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.oauthToken'")
-            r = cur.fetchone()
-            if r and r[0]:
-                for text in collect_decoded_texts(r[0]):
-                    if not access_token:
-                        toks = ACCESS_TOKEN_RE.findall(text)
-                        if toks:
-                            access_token = toks[0]
-                    if not refresh_token:
-                        rfs = REFRESH_TOKEN_RE.findall(text)
-                        if rfs:
-                            refresh_token = rfs[0]
-                    if access_token and refresh_token:
-                        break
+            # 3. oauthToken -> extract access_token and refresh_token (only for legacy 1.x DB auth)
+            if ide_source != 'google.google-antigravity':
+                cur.execute("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.oauthToken'")
+                r = cur.fetchone()
+                if r and r[0]:
+                    for text in collect_decoded_texts(r[0]):
+                        if not access_token:
+                            toks = ACCESS_TOKEN_RE.findall(text)
+                            if toks:
+                                access_token = toks[0]
+                        if not refresh_token:
+                            rfs = REFRESH_TOKEN_RE.findall(text)
+                            if rfs:
+                                refresh_token = rfs[0]
+                        if access_token and refresh_token:
+                            break
         except Exception:
             pass
         finally:
@@ -225,7 +266,8 @@ def extract_auth(ide_db_path=None, app_storage_path=None):
             'email': email,
             'access_token': access_token,
             'refresh_token': refresh_token,
-            'source': 'antigravity-ide-db' if email else None,
+            'source': ide_source,
+            'ide_source': ide_source,
             'agy2_email': agy2_email,
             'agy2_source': 'antigravity-app-storage' if agy2_email else None,
         }

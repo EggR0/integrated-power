@@ -91,10 +91,59 @@ $results = @{
     activeAgy2Account = ""
     appStorageAgy2Account = ""
     defaultTargetEmail = ""
+    unifiedTargetEmail = ""
+    ideTargetEmail = ""
 }
 $accountMeta = @{}
+$unifiedLastWritten = [int64]0
+$ideLastWritten = [int64]0
 
-# 1. Enumerate Windows Credential Manager
+# 1a. Enumerate IP-owned protected vault (integrated-power:agy:*) first
+$vaultCount = 0
+$vaultPtrArray = [IntPtr]::Zero
+if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("integrated-power:agy:*", 0, [ref]$vaultCount, [ref]$vaultPtrArray)) {
+    try {
+        for ($i = 0; $i -lt $vaultCount; $i++) {
+            $credPtr = [Runtime.InteropServices.Marshal]::ReadIntPtr($vaultPtrArray, $i * [IntPtr]::Size)
+            $c = [Runtime.InteropServices.Marshal]::PtrToStructure($credPtr, [type][AgyMultiCredCollector.NativeMethods+Credential])
+            $target = $c.TargetName
+            if (-not $target.StartsWith('integrated-power:agy:')) { continue }
+            $data = Read-Cred $target
+            if ($data -and $data.Value) {
+                try {
+                    $json = $data.Value | ConvertFrom-Json
+                    $email = [string]$json.id_token_email
+                    if (-not $email) { $email = $target.Substring('integrated-power:agy:'.Length) }
+                    if ($email -and $json.token) {
+                        $hasRt = [bool]($json.token.refresh_token)
+                        $lw = [int64]$data.LastWritten
+                        $prev = $accountMeta[$email]
+                        $shouldSet = (-not $results.accounts.ContainsKey($email)) -or ($hasRt -and -not $prev.hasRt) -or ($hasRt -eq $prev.hasRt -and $lw -gt $prev.lastWritten)
+                        if ($shouldSet) {
+                            $results.accounts[$email] = @{
+                                email = $email
+                                source = "ip-vault"
+                                target = $target
+                                token = $json.token
+                                auth_method = $json.auth_method
+                            }
+                            $accountMeta[$email] = @{
+                                lastWritten = $lw
+                                hasRt = $hasRt
+                                target = $target
+                                isVault = $true
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+    } finally {
+        [AgyMultiCredCollector.NativeMethods]::CredFree($vaultPtrArray)
+    }
+}
+
+# 1b. Enumerate Windows Credential Manager (gemini:antigravity*)
 $count = 0
 $ptrArray = [IntPtr]::Zero
 if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 0, [ref]$count, [ref]$ptrArray)) {
@@ -103,7 +152,8 @@ if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 
             $credPtr = [Runtime.InteropServices.Marshal]::ReadIntPtr($ptrArray, $i * [IntPtr]::Size)
             $c = [Runtime.InteropServices.Marshal]::PtrToStructure($credPtr, [type][AgyMultiCredCollector.NativeMethods+Credential])
             $target = $c.TargetName
-            if ($target -ne 'gemini:antigravity' -and -not $target.StartsWith('gemini:antigravity:')) { continue }
+            $isKnownTarget = ($target -in @('gemini:antigravity', 'gemini:antigravity-unified', 'gemini:antigravity-ide')) -or $target.StartsWith('gemini:antigravity:')
+            if (-not $isKnownTarget) { continue }
             $data = Read-Cred $target
             if ($data -and $data.Value) {
                 try {
@@ -116,6 +166,14 @@ if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 
                             if ($json.token -and (-not $existingSpec -or -not $existingSpec.Value -or $data.LastWritten -gt $existingSpec.LastWritten)) {
                                 $null = Write-Cred "gemini:antigravity:$email" "antigravity" $data.Value
                             }
+                        } elseif ($target -eq 'gemini:antigravity-unified') {
+                            # Read-only active-account tracking; never overwrite gemini:antigravity:<email> or IP vault.
+                            $results.unifiedTargetEmail = $email
+                            $unifiedLastWritten = [int64]$data.LastWritten
+                        } elseif ($target -eq 'gemini:antigravity-ide') {
+                            # Read-only active-account tracking; never overwrite gemini:antigravity:<email> or IP vault.
+                            $results.ideTargetEmail = $email
+                            $ideLastWritten = [int64]$data.LastWritten
                         }
 
                         $hasRt = [bool]($json.token -and $json.token.refresh_token)
@@ -125,7 +183,11 @@ if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 
                             $shouldSet = $true
                         } else {
                             $prev = $accountMeta[$email]
-                            if ($hasRt -and -not $prev.hasRt) {
+                            if ($prev.isVault) {
+                                $shouldSet = $false
+                            } elseif ($target -in @('gemini:antigravity-unified', 'gemini:antigravity-ide')) {
+                                $shouldSet = $false
+                            } elseif ($hasRt -and -not $prev.hasRt) {
                                 $shouldSet = $true
                             } elseif ($hasRt -eq $prev.hasRt -and $lw -gt $prev.lastWritten) {
                                 $shouldSet = $true
@@ -145,6 +207,7 @@ if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 
                                 lastWritten = $lw
                                 hasRt = $hasRt
                                 target = $target
+                                isVault = $false
                             }
                         }
                     }
@@ -156,27 +219,38 @@ if ([AgyMultiCredCollector.NativeMethods]::CredEnumerate("gemini:antigravity*", 
     }
 }
 
-# 2. Check default target explicitly if not captured
-if (-not $results.defaultTargetEmail) {
-    $def = Read-Cred 'gemini:antigravity'
+# 2. Check default, unified, and ide targets explicitly if not captured
+foreach ($explicitTarget in @('gemini:antigravity', 'gemini:antigravity-unified', 'gemini:antigravity-ide')) {
+    $alreadyCaptured = (
+        ($explicitTarget -eq 'gemini:antigravity' -and $results.defaultTargetEmail) -or
+        ($explicitTarget -eq 'gemini:antigravity-unified' -and $results.unifiedTargetEmail) -or
+        ($explicitTarget -eq 'gemini:antigravity-ide' -and $results.ideTargetEmail)
+    )
+    if ($alreadyCaptured) { continue }
+    $def = Read-Cred $explicitTarget
     if ($def -and $def.Value) {
         try {
             $j = $def.Value | ConvertFrom-Json
             if ($j.id_token_email) {
                 $defEmail = [string]$j.id_token_email
-                $results.defaultTargetEmail = $defEmail
-                if (-not $results.accounts.ContainsKey($defEmail)) {
+                $lw = [int64]$def.LastWritten
+                if ($explicitTarget -eq 'gemini:antigravity') { $results.defaultTargetEmail = $defEmail }
+                elseif ($explicitTarget -eq 'gemini:antigravity-unified') { $results.unifiedTargetEmail = $defEmail; $unifiedLastWritten = $lw }
+                elseif ($explicitTarget -eq 'gemini:antigravity-ide') { $results.ideTargetEmail = $defEmail; $ideLastWritten = $lw }
+                $hasRt = [bool]($j.token -and $j.token.refresh_token)
+                $prev = $accountMeta[$defEmail]
+                if (-not $results.accounts.ContainsKey($defEmail) -or ($hasRt -and -not $prev.hasRt) -or ($hasRt -eq $prev.hasRt -and $lw -gt $prev.lastWritten)) {
                     $results.accounts[$defEmail] = @{
                         email = $defEmail
                         source = "credential-manager"
-                        target = "gemini:antigravity"
+                        target = $explicitTarget
                         token = $j.token
                         auth_method = $j.auth_method
                     }
                     $accountMeta[$defEmail] = @{
-                        lastWritten = [int64]$def.LastWritten
-                        hasRt = [bool]($j.token -and $j.token.refresh_token)
-                        target = "gemini:antigravity"
+                        lastWritten = $lw
+                        hasRt = $hasRt
+                        target = $explicitTarget
                     }
                 }
             }
@@ -203,6 +277,9 @@ if (Test-Path $extractScript) {
         $null = $proc.WaitForExit(10000)
         if ($extractedRaw) {
             $authObj = $extractedRaw | ConvertFrom-Json
+            if ($authObj -and $authObj.source) {
+                $ideAuthSource = [string]$authObj.source
+            }
             if ($authObj -and $authObj.agy2_email) {
                 $results.appStorageAgy2Account = [string]$authObj.agy2_email
             }
@@ -237,7 +314,8 @@ if (Test-Path $extractScript) {
                     } catch {}
                 }
 
-                if (-not $usedSpec -and (-not $results.accounts.ContainsKey($ideEmail) -or -not $results.accounts[$ideEmail].token -or ($authObj.refresh_token -and $results.accounts[$ideEmail].token.refresh_token -ne $authObj.refresh_token))) {
+                $isVaultProtected = [bool]($accountMeta.ContainsKey($ideEmail) -and $accountMeta[$ideEmail].isVault)
+                if (-not $isVaultProtected -and $ideAuthSource -ne 'google.google-antigravity' -and -not $usedSpec -and (-not $results.accounts.ContainsKey($ideEmail) -or -not $results.accounts[$ideEmail].token -or ($authObj.refresh_token -and $results.accounts[$ideEmail].token.refresh_token -ne $authObj.refresh_token))) {
                     if ($authObj.access_token -or $authObj.refresh_token) {
                         $tokenObj = @{
                             access_token = $authObj.access_token
@@ -265,7 +343,40 @@ if (Test-Path $extractScript) {
     } catch {}
 }
 
-$results.activeAgy2Account = if ($results.defaultTargetEmail) {
+# Compute latest state.vscdb (+WAL) FILETIME to arbitrate against gemini:antigravity-ide
+$ideDbFileTime = [int64]0
+foreach ($dbCandidate in @("$env:APPDATA\Antigravity IDE\User\globalStorage\state.vscdb", "$env:APPDATA\Antigravity IDE\User\globalStorage\state.vscdb-wal")) {
+    if (Test-Path $dbCandidate) {
+        try {
+            $ft = (Get-Item $dbCandidate).LastWriteTimeUtc.ToFileTimeUtc()
+            if ($ft -gt $ideDbFileTime) { $ideDbFileTime = $ft }
+        } catch {}
+    }
+}
+
+if (-not ($ideAuthSource -eq 'google.google-antigravity' -and $results.activeIdeAccount)) {
+    if ($results.ideTargetEmail -and (-not $results.activeIdeAccount -or $ideLastWritten -ge $ideDbFileTime)) {
+        $results.activeIdeAccount = $results.ideTargetEmail
+    }
+}
+
+$appStorageFileTime = [int64]0
+$appStoragePath = "$env:APPDATA\Antigravity\app_storage.json"
+if (Test-Path $appStoragePath) {
+    try {
+        $appStorageFileTime = (Get-Item $appStoragePath).LastWriteTimeUtc.ToFileTimeUtc()
+    } catch {}
+}
+
+$results.activeAgy2Account = if ($results.appStorageAgy2Account -and $results.unifiedTargetEmail) {
+    if ($appStorageFileTime -gt $unifiedLastWritten) {
+        $results.appStorageAgy2Account
+    } else {
+        $results.unifiedTargetEmail
+    }
+} elseif ($results.unifiedTargetEmail) {
+    $results.unifiedTargetEmail
+} elseif ($results.defaultTargetEmail) {
     $results.defaultTargetEmail
 } elseif ($results.appStorageAgy2Account) {
     $results.appStorageAgy2Account
@@ -273,21 +384,23 @@ $results.activeAgy2Account = if ($results.defaultTargetEmail) {
     ""
 }
 
-if ($results.activeAgy2Account -and -not $results.accounts.ContainsKey($results.activeAgy2Account)) {
-    $agy2Cred = Read-Cred "gemini:antigravity:$($results.activeAgy2Account)"
-    if ($agy2Cred -and $agy2Cred.Value) {
-        try {
-            $j2 = $agy2Cred.Value | ConvertFrom-Json
-            if ($j2.token) {
-                $results.accounts[$results.activeAgy2Account] = @{
-                    email = $results.activeAgy2Account
-                    source = "credential-manager"
-                    target = "gemini:antigravity:$($results.activeAgy2Account)"
-                    token = $j2.token
-                    auth_method = $j2.auth_method
+foreach ($activeCandidate in @($results.activeIdeAccount, $results.activeAgy2Account)) {
+    if ($activeCandidate -and -not $results.accounts.ContainsKey($activeCandidate)) {
+        $candCred = Read-Cred "gemini:antigravity:$activeCandidate"
+        if ($candCred -and $candCred.Value) {
+            try {
+                $jc = $candCred.Value | ConvertFrom-Json
+                if ($jc.token) {
+                    $results.accounts[$activeCandidate] = @{
+                        email = $activeCandidate
+                        source = "credential-manager"
+                        target = "gemini:antigravity:$activeCandidate"
+                        token = $jc.token
+                        auth_method = $jc.auth_method
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
     }
 }
 

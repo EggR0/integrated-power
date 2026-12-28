@@ -394,13 +394,20 @@ function readAgy2AppStorageEmail(): string | undefined {
   return undefined;
 }
 
-function isCachedAccountStateStale(data: any, stateFileMtimeMs: number, nowMs: number): boolean {
+function isCachedAccountStateStale(data: any, stateFileMtimeMs: number, _nowMs: number): boolean {
   const appData = process.env.APPDATA;
   if (!appData || !data || typeof data !== "object") return false;
 
   const scopePath = path.join(appData, "Antigravity", "credential-user-scope");
   try {
     if (fs.existsSync(scopePath) && fs.statSync(scopePath).mtimeMs > stateFileMtimeMs) {
+      return true;
+    }
+  } catch {}
+
+  const appStoragePath = path.join(appData, "Antigravity", "app_storage.json");
+  try {
+    if (fs.existsSync(appStoragePath) && fs.statSync(appStoragePath).mtimeMs > stateFileMtimeMs) {
       return true;
     }
   } catch {}
@@ -416,15 +423,20 @@ function isCachedAccountStateStale(data: any, stateFileMtimeMs: number, nowMs: n
     if (!cachedAgy2 || cachedAgy2.toLowerCase() !== appStorageEmail.toLowerCase()) {
       return true;
     }
+  } else if (!data.activeAgy2AccountEmail) {
+    return true;
   }
 
   const ideVscdbPath = path.join(appData, "Antigravity IDE", "User", "globalStorage", "state.vscdb");
+  const ideWalPath = `${ideVscdbPath}-wal`;
   try {
     if (fs.existsSync(ideVscdbPath)) {
       if (!data.activeIdeAccountEmail) {
         return true;
       }
-      if (nowMs - stateFileMtimeMs > 15_000 && fs.statSync(ideVscdbPath).mtimeMs > stateFileMtimeMs) {
+      const dbMtime = fs.statSync(ideVscdbPath).mtimeMs;
+      const walMtime = fs.existsSync(ideWalPath) ? fs.statSync(ideWalPath).mtimeMs : 0;
+      if (Math.max(dbMtime, walMtime) > stateFileMtimeMs) {
         return true;
       }
     }
@@ -472,11 +484,7 @@ export async function scanLiveTokenStatus(options: TokenStatusScannerOptions = {
           }
           return mapped;
         }
-        if (!options.tokenManager && !options.force) {
-          const manager = getOrCreateHeadlessManager(managerKey, assetRoot);
-          triggerBackgroundHeadlessRefresh(managerKey, manager, persistPath, true, now);
-          return { ...mapCachedTokenStatus(data), refreshing: true };
-        }
+        // Account login state changed: bypass stale cache and await a fresh read below.
       }
     } catch {
       // Missing, malformed or stale file falls through to the shared collector.

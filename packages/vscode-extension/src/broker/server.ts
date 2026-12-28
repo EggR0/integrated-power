@@ -88,7 +88,7 @@ interface PrewarmResult {
 
 interface PersistedPrewarmArbitration {
   schemaVersion: 1;
-  windows: Record<string, { windowId: string; status: "dispatching" | "dispatched" | "failed"; attemptedAt: number; claimId: string; error?: string; consecutiveFailures?: number }>;
+  windows: Record<string, { windowId: string; status: "dispatching" | "dispatched" | "failed"; attemptedAt: number; claimId: string; error?: string }>;
   idempotency: Record<string, { fingerprint: string; result: PrewarmResult }>;
 }
 
@@ -1293,10 +1293,22 @@ async function executePrewarmRequest(
   const windowKey = `${accountScope}:${prefix}:${windowType}:${windowId}`;
   const previous = state.windows[windowKey];
   const duplicateCooldownMs = manual ? 5_000 : 60_000;
-  const failureBackoffMs = !manual && previous?.status === "failed"
-    ? Math.min(30 * 60_000, 60_000 * Math.pow(2, Math.max(0, (previous.consecutiveFailures ?? 1) - 1)))
-    : (manual ? 5_000 : 30_000);
-  if (previous && (previous.status === "dispatching" || (previous.status === "dispatched" && Date.now() - previous.attemptedAt < duplicateCooldownMs) || Date.now() - previous.attemptedAt < failureBackoffMs)) {
+  if (previous && !manual && previous.status === "failed") {
+    return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, {
+      httpStatus: 200,
+      result: {
+        ok: true,
+        status: "duplicate",
+        timerConfirmed: false,
+        claimId: previous.claimId,
+        model: prefix,
+        targetModel: resolved.model,
+        account: resolvedAccount,
+        error: "Automatic prewarm failed in this quota window; automatic retries are stopped until the next window or a manual prewarm.",
+      },
+    });
+  }
+  if (previous && (previous.status === "dispatching" || (previous.status === "dispatched" && Date.now() - previous.attemptedAt < duplicateCooldownMs) || (manual && previous.status === "failed" && Date.now() - previous.attemptedAt < duplicateCooldownMs))) {
     if (manual) appendBrokerLog(stateRoot, `[PREWARM] Duplicate request for windowKey=${windowKey}; prior claimId=${previous.claimId}, status=${previous.status}`);
     return rememberPrewarmResult(state, statePath, idempotencyKey, fingerprint, { httpStatus: 200, result: { ok: true, status: "duplicate", timerConfirmed: false, claimId: previous.claimId, model: prefix, targetModel: resolved.model, account: resolvedAccount, error: "This quota window already has an active or completed prewarm claim." } });
   }
@@ -1431,10 +1443,7 @@ async function executePrewarmRequest(
   const result: PrewarmResult = dispatched.spawned
     ? { ok: true, status: "dispatched", timerConfirmed: false, claimId, model: prefix, targetModel: resolved.model, account: resolvedAccount, cancelledEarly: dispatched.cancelledEarly, durationMs: dispatched.durationMs }
     : { ok: false, status: "failed", timerConfirmed: false, claimId, model: prefix, targetModel: resolved.model, account: resolvedAccount, cancelledEarly: dispatched.cancelledEarly, durationMs: dispatched.durationMs, error: dispatched.error ?? "Prewarm process did not start." };
-  const consecutiveFailures = dispatched.spawned
-    ? 0
-    : (previous?.status === "failed" ? (previous.consecutiveFailures ?? 1) : 0) + 1;
-  state.windows[windowKey] = { windowId, status: dispatched.spawned ? "dispatched" : "failed", attemptedAt: Date.now(), claimId, error: result.error, consecutiveFailures };
+  state.windows[windowKey] = { windowId, status: dispatched.spawned ? "dispatched" : "failed", attemptedAt: Date.now(), claimId, error: result.error };
   appendBrokerLog(stateRoot, `[PREWARM] Dispatch outcome: ok=${result.ok}, status=${result.status}${result.error ? `, error=${result.error}` : ""}`);
 
   if (dispatched.spawned) {
@@ -1785,27 +1794,31 @@ async function readAccountCredentialJson(targetAccount: string, stateRoot?: stri
   const expectedEmail = targetAccount.toLowerCase();
 
   if (readScript) {
-    const specificRaw = await execFileUtf8("powershell.exe", [
-      "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-      "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", `gemini:antigravity:${targetAccount}`,
-    ]);
-    if (specificRaw) {
-      try {
-        const parsed = JSON.parse(specificRaw);
-        if (parsed?.token) return specificRaw;
-      } catch {}
+    for (const targetName of [`integrated-power:agy:${targetAccount}`, `gemini:antigravity:${targetAccount}`]) {
+      const specificRaw = await execFileUtf8("powershell.exe", [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+        "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", targetName,
+      ]);
+      if (specificRaw) {
+        try {
+          const parsed = JSON.parse(specificRaw);
+          if (parsed?.token) return specificRaw;
+        } catch {}
+      }
     }
 
-    const defaultRaw = await execFileUtf8("powershell.exe", [
-      "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-      "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", "gemini:antigravity",
-    ]);
-    if (defaultRaw) {
-      try {
-        const parsed = JSON.parse(defaultRaw);
-        const email = typeof parsed?.id_token_email === "string" ? parsed.id_token_email.trim().toLowerCase() : "";
-        if (parsed?.token && email === expectedEmail) return defaultRaw;
-      } catch {}
+    for (const defaultTarget of ["gemini:antigravity", "gemini:antigravity-unified"]) {
+      const defaultRaw = await execFileUtf8("powershell.exe", [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+        "-ExecutionPolicy", "Bypass", "-File", readScript, "-Target", defaultTarget,
+      ]);
+      if (defaultRaw) {
+        try {
+          const parsed = JSON.parse(defaultRaw);
+          const email = typeof parsed?.id_token_email === "string" ? parsed.id_token_email.trim().toLowerCase() : "";
+          if (parsed?.token && email === expectedEmail) return defaultRaw;
+        } catch {}
+      }
     }
   } else {
     appendBrokerLog(stateRoot, `[PREWARM] read-agy-credential.ps1 not found in broker asset paths.`);
@@ -1876,6 +1889,7 @@ async function runAgyPrewarmWithAccount(
       fs.mkdirSync(isolatedCliDir, { recursive: true });
       fs.mkdirSync(isolatedRoamingDir, { recursive: true });
       fs.writeFileSync(path.join(isolatedCliDir, "antigravity-oauth-token"), credJson, { encoding: "utf8", mode: 0o600 });
+      fs.writeFileSync(path.join(isolatedCliDir, "antigravity-oauth-token-unified"), credJson, { encoding: "utf8", mode: 0o600 });
       appendBrokerLog(stateRoot, `[PREWARM] [IsolatedTokenStorage] Running ${target} prewarm for ${targetAccount} in isolated temp home (live Windows credentials untouched)`);
     }
 
@@ -1887,11 +1901,12 @@ async function runAgyPrewarmWithAccount(
       return { spawned: false, durationMs: Date.now() - startedAt, error: "Antigravity CLI (agy.exe) was not found." };
     }
 
-    const buildAgyArgs = (includeEffort: boolean): string[] => [
+    const buildAgyArgs = (attemptModel: string, includeEffort: boolean): string[] => [
       "-p", PREWARM_ENGLISH_PROMPT,
-      "--model", model,
+      "--model", attemptModel,
       ...(includeEffort ? ["--effort", "low"] : []),
       "--disable-slash-commands",
+      "--no-server",
       "--output-format", "stream-json",
       "--print-timeout", "60s",
     ];
@@ -1907,6 +1922,8 @@ async function runAgyPrewarmWithAccount(
       envVars.AGY_ADC_AUTH = "0";
       if (isolatedHome && isolatedRoamingDir) {
         envVars.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+        envVars.AGY_UNIFIED_LOGINS = "0";
+        envVars.AGY_ENABLE_SHARED_SERVER = "0";
         envVars.USERPROFILE = isolatedHome;
         envVars.HOME = isolatedHome;
         envVars.APPDATA = isolatedRoamingDir;
@@ -1921,9 +1938,9 @@ async function runAgyPrewarmWithAccount(
       }
     }
 
-    const runAttempt = (includeEffort: boolean): Promise<{ spawned: boolean; cancelledEarly?: boolean; durationMs?: number; error?: string; rawOutput?: string }> => {
-      const agyArgs = buildAgyArgs(includeEffort);
-      appendBrokerLog(stateRoot, `[PREWARM] Spawning agy direct (no-console): "${agyBin}" -p "${PREWARM_ENGLISH_PROMPT}" --model "${model}"${includeEffort ? " --effort low" : ""} --output-format stream-json (target=${target}, account=${targetAccount})`);
+    const runAttempt = (attemptModel: string, includeEffort: boolean): Promise<{ spawned: boolean; cancelledEarly?: boolean; durationMs?: number; error?: string; rawOutput?: string }> => {
+      const agyArgs = buildAgyArgs(attemptModel, includeEffort);
+      appendBrokerLog(stateRoot, `[PREWARM] Spawning agy direct (no-console): "${agyBin}" -p "${PREWARM_ENGLISH_PROMPT}" --model "${attemptModel}"${includeEffort ? " --effort low" : ""} --output-format stream-json (target=${target}, account=${targetAccount})`);
       return new Promise((resolve) => {
         let settled = false;
         let procClosed = false;
@@ -2023,13 +2040,23 @@ async function runAgyPrewarmWithAccount(
     };
 
     const includeEffort = shouldPassAgyEffortFlag(model);
-    let outcome = await runAttempt(includeEffort);
+    let outcome = await runAttempt(model, includeEffort);
     if (!outcome.spawned && includeEffort && outcome.rawOutput && /--effort is not supported/i.test(outcome.rawOutput)) {
       appendBrokerLog(stateRoot, `[PREWARM] Retrying ${target} without --effort flag for model ${model}`);
-      outcome = await runAttempt(false);
+      outcome = await runAttempt(model, false);
     }
     if (!outcome.spawned && outcome.rawOutput && /invalid model selection/i.test(outcome.rawOutput)) {
       clearDiscoveredAgyModelsCache(stateRoot);
+      const refreshedModel = getLowestAgyModel(target === "opus" ? "claude" : target === "argon" ? "argon" : "gemini").model;
+      if (refreshedModel && refreshedModel !== model) {
+        appendBrokerLog(stateRoot, `[PREWARM] Model "${model}" rejected as invalid; retrying ${target} with freshly discovered model "${refreshedModel}"`);
+        const refreshedEffort = shouldPassAgyEffortFlag(refreshedModel);
+        outcome = await runAttempt(refreshedModel, refreshedEffort);
+        if (!outcome.spawned && refreshedEffort && outcome.rawOutput && /--effort is not supported/i.test(outcome.rawOutput)) {
+          appendBrokerLog(stateRoot, `[PREWARM] Retrying ${target} without --effort flag for model ${refreshedModel}`);
+          outcome = await runAttempt(refreshedModel, false);
+        }
+      }
     }
     return {
       spawned: outcome.spawned,
@@ -2055,80 +2082,107 @@ async function spawnPrewarm(
   const startedAt = Date.now();
 
   if (target === "codex") {
-    return new Promise((resolve) => {
-      let finished = false;
-      const finish = (result: { spawned: boolean; cancelledEarly?: boolean; error?: string }) => {
-        if (finished) return;
-        finished = true;
-        resolve({ ...result, durationMs: Date.now() - startedAt });
-      };
-      try {
-        const codexCli = findCodexCliSync();
-        if (!codexCli) {
-          appendBrokerLog(stateRoot, `[PREWARM] Codex CLI is unavailable.`);
-          return finish({ spawned: false, error: "Codex CLI is unavailable." });
-        }
-        const lowest = getLowestCodexModel();
-        appendBrokerLog(stateRoot, `[PREWARM] Spawning Codex CLI: "${codexCli}" exec -m "${lowest.model}" prompt="${PREWARM_ENGLISH_PROMPT}" for target=codex`);
-        const proc = cp.spawn(codexCli, ["exec", "-m", lowest.model, "--skip-git-repo-check", "--ephemeral", "--ignore-rules", "--disable", "skills", "-c", `model="${lowest.model}"`, "-c", `model_reasoning_effort="${lowest.reasoningEffort}"`, PREWARM_ENGLISH_PROMPT], {
-          cwd: prewarmCwd,
-          stdio: ["ignore", "pipe", "pipe"],
-          windowsHide: true,
-          shell: codexCli === "codex" || codexCli.endsWith(".cmd"),
-        });
-        const chunks: Buffer[] = [];
-        let cancelled = false;
-        const cancelAfterFirstDelta = (text: string) => {
-          if (cancelled) return;
-          if (text.trim().length > 0) {
-            cancelled = true;
-            appendBrokerLog(stateRoot, `[PREWARM] Codex response stream started (+${Date.now() - startedAt}ms) -> cancelling immediately to minimize tokens.`);
-            killProcessTreeWindows(proc.pid);
-            finish({ spawned: true, cancelledEarly: true });
-          }
+    const codexCli = findCodexCliSync();
+    if (!codexCli) {
+      appendBrokerLog(stateRoot, `[PREWARM] Codex CLI is unavailable.`);
+      return { spawned: false, durationMs: Date.now() - startedAt, error: "Codex CLI is unavailable." };
+    }
+    const lowest = getLowestCodexModel();
+
+    const runCodexAttempt = (codexArgs: string[]): Promise<{ spawned: boolean; cancelledEarly?: boolean; durationMs?: number; error?: string; rawOutput?: string }> => {
+      appendBrokerLog(stateRoot, `[PREWARM] Spawning Codex CLI: "${codexCli}" ${codexArgs.slice(0, 6).join(" ")} ... prompt="${PREWARM_ENGLISH_PROMPT}" for target=codex`);
+      return new Promise((resolve) => {
+        let finished = false;
+        let procClosed = false;
+        const finish = (result: { spawned: boolean; cancelledEarly?: boolean; error?: string; rawOutput?: string }) => {
+          if (finished) return;
+          finished = true;
+          resolve({ ...result, durationMs: Date.now() - startedAt });
         };
-        proc.stdout?.on("data", (chunk) => {
-          chunks.push(chunk);
-          cancelAfterFirstDelta(chunk.toString("utf8"));
-        });
-        proc.stderr?.on("data", (chunk) => chunks.push(chunk));
-        const spawnTimer = setTimeout(() => {
-          if (proc.pid && !cancelled) {
-            appendBrokerLog(stateRoot, `[PREWARM] Codex CLI started (PID: ${proc.pid})`);
-            finish({ spawned: true });
-          }
-        }, 500);
-        const timer = setTimeout(() => {
-          if (!cancelled) {
-            killProcessTreeWindows(proc.pid);
-            appendBrokerLog(stateRoot, `[PREWARM] Codex CLI timed out after 8s (force killed).`);
-            finish({ spawned: true, cancelledEarly: true });
-          }
-        }, 8000);
-        proc.once("error", (error) => {
-          clearTimeout(spawnTimer);
-          clearTimeout(timer);
-          appendBrokerLog(stateRoot, `[PREWARM] Codex CLI process error: ${error.message}`);
-          finish({ spawned: false, error: error.message });
-        });
-        proc.once("close", (code) => {
-          clearTimeout(spawnTimer);
-          clearTimeout(timer);
-          const output = Buffer.concat(chunks).toString("utf8").trim();
-          if (cancelled || code === 0 || code === null) {
-            appendBrokerLog(stateRoot, `[PREWARM] Codex CLI completed (exit=${code}, cancelledEarly=${cancelled}, +${Date.now() - startedAt}ms). Output: ${output.slice(0, 120)}`);
-            finish({ spawned: true, cancelledEarly: cancelled });
-          } else {
-            appendBrokerLog(stateRoot, `[PREWARM] Codex CLI exited with code ${code}. Output: ${output.slice(0, 300)}`);
-            finish({ spawned: false, error: `Codex exited with code ${code}` });
-          }
-        });
-      } catch (error) {
-        const errStr = error instanceof Error ? error.message : String(error);
-        appendBrokerLog(stateRoot, `[PREWARM] Unexpected spawn error: ${errStr}`);
-        finish({ spawned: false, error: errStr });
-      }
-    });
+        try {
+          const proc = cp.spawn(codexCli, codexArgs, {
+            cwd: prewarmCwd,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+            shell: codexCli === "codex" || codexCli.endsWith(".cmd"),
+          });
+          const chunks: Buffer[] = [];
+          let cancelled = false;
+          const waitCloseThenFinish = (res: { spawned: boolean; cancelledEarly?: boolean; error?: string; rawOutput?: string }) => {
+            if (procClosed) {
+              finish(res);
+              return;
+            }
+            const closeFallback = setTimeout(() => finish(res), 1500);
+            closeFallback.unref?.();
+            proc.once("close", () => {
+              clearTimeout(closeFallback);
+              finish(res);
+            });
+          };
+          const cancelAfterFirstDelta = (text: string) => {
+            if (cancelled) return;
+            if (text.trim().length > 0) {
+              cancelled = true;
+              appendBrokerLog(stateRoot, `[PREWARM] Codex response stream started (+${Date.now() - startedAt}ms) -> cancelling immediately to minimize tokens.`);
+              killProcessTreeWindows(proc.pid);
+              waitCloseThenFinish({ spawned: true, cancelledEarly: true });
+            }
+          };
+          proc.stdout?.on("data", (chunk) => {
+            chunks.push(chunk);
+            cancelAfterFirstDelta(chunk.toString("utf8"));
+          });
+          proc.stderr?.on("data", (chunk) => chunks.push(chunk));
+          const timer = setTimeout(() => {
+            if (!cancelled) {
+              killProcessTreeWindows(proc.pid);
+              appendBrokerLog(stateRoot, `[PREWARM] Codex CLI timed out after 45s (force killed).`);
+              waitCloseThenFinish({ spawned: false, error: "Codex CLI timed out before model response started." });
+            }
+          }, 45_000);
+          proc.once("error", (error) => {
+            procClosed = true;
+            clearTimeout(timer);
+            appendBrokerLog(stateRoot, `[PREWARM] Codex CLI process error: ${error.message}`);
+            finish({ spawned: false, error: error.message });
+          });
+          proc.once("close", (code) => {
+            procClosed = true;
+            clearTimeout(timer);
+            const output = Buffer.concat(chunks).toString("utf8").trim();
+            if (cancelled || code === 0) {
+              appendBrokerLog(stateRoot, `[PREWARM] Codex CLI completed (exit=${code}, cancelledEarly=${cancelled}, +${Date.now() - startedAt}ms). Output: ${output.slice(0, 120)}`);
+              finish({ spawned: true, cancelledEarly: cancelled });
+            } else {
+              appendBrokerLog(stateRoot, `[PREWARM] Codex CLI exited with code ${code}. Output: ${output.slice(0, 300)}`);
+              finish({ spawned: false, error: `Codex exited with code ${code}: ${output.slice(0, 150)}`, rawOutput: output });
+            }
+          });
+        } catch (error) {
+          const errStr = error instanceof Error ? error.message : String(error);
+          appendBrokerLog(stateRoot, `[PREWARM] Unexpected spawn error: ${errStr}`);
+          finish({ spawned: false, error: errStr });
+        }
+      });
+    };
+
+    const primaryArgs = ["exec", "-m", lowest.model, "--skip-git-repo-check", "--ephemeral", "--ignore-rules", "--effort", lowest.reasoningEffort, "--color", "never", PREWARM_ENGLISH_PROMPT];
+    let outcome = await runCodexAttempt(primaryArgs);
+    if (!outcome.spawned && outcome.rawOutput && /unknown feature flag|unexpected argument|unrecognized option|unknown option|unknown flag/i.test(outcome.rawOutput)) {
+      appendBrokerLog(stateRoot, `[PREWARM] Codex CLI rejected flags; retrying with minimal exec args.`);
+      outcome = await runCodexAttempt(["exec", "-m", lowest.model, "--skip-git-repo-check", PREWARM_ENGLISH_PROMPT]);
+    }
+    if (!outcome.spawned && outcome.rawOutput && /invalid model|model.*not found|unsupported model|does not exist/i.test(outcome.rawOutput)) {
+      appendBrokerLog(stateRoot, `[PREWARM] Codex CLI rejected model "${lowest.model}"; retrying with default model.`);
+      outcome = await runCodexAttempt(["exec", "--skip-git-repo-check", PREWARM_ENGLISH_PROMPT]);
+    }
+    return {
+      spawned: outcome.spawned,
+      cancelledEarly: outcome.cancelledEarly,
+      durationMs: outcome.durationMs,
+      error: outcome.error,
+    };
   }
 
   const targetAccount = account?.trim();

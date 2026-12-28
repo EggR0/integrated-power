@@ -875,7 +875,17 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
       assert.strictEqual(failedPrewarm.status, "failed");
       assert.strictEqual((await fetch(quotaSettingsUrl).then((response) => response.json())).settings.prewarmModes.opus, "once", "failed dispatch leaves Once armed");
       const immediateAutoRetryAfterFailure = await fetch(`http://127.0.0.1:${httpServer.port}/v1/tokens/prewarm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "opus", manual: false, expectedSettingsRevision: 3, idempotencyKey: "opus-once-failed-backoff-retry" }) }).then((response) => response.json());
-      assert.strictEqual(immediateAutoRetryAfterFailure.status, "duplicate", "immediate auto-prewarm retry after failure must be suppressed by backoff");
+      assert.strictEqual(immediateAutoRetryAfterFailure.status, "duplicate", "auto-prewarm retry after failure must be stopped for the current window");
+      const prewarmStateFile = path.join(telemetryRoot, "broker", "prewarm-arbitration.json");
+      const agedState = JSON.parse(fs.readFileSync(prewarmStateFile, "utf8"));
+      for (const [k, v] of Object.entries(agedState.windows || {})) {
+        if (k.includes(":opus:5h:") && v && v.status === "failed") {
+          v.attemptedAt = Date.now() - 2 * 60 * 60 * 1000;
+        }
+      }
+      fs.writeFileSync(prewarmStateFile, JSON.stringify(agedState, null, 2), "utf8");
+      const agedAutoRetryAfterFailure = await fetch(`http://127.0.0.1:${httpServer.port}/v1/tokens/prewarm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "opus", manual: false, expectedSettingsRevision: 3, idempotencyKey: "opus-once-failed-aged-retry" }) }).then((response) => response.json());
+      assert.strictEqual(agedAutoRetryAfterFailure.status, "duplicate", "auto-prewarm must remain stopped for the rest of the current window even hours later");
       const staleSettings = await fetch(quotaSettingsUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...settingsWrite, idempotencyKey: "settings-stale-1", settings: { ...seededSettings, pollIntervalMs: 9000 } }) });
       assert.strictEqual(staleSettings.status, 409);
       const staleSettingsBody = await staleSettings.json();
@@ -1662,6 +1672,8 @@ fs.writeFileSync(path.join(workspaceRoot, 'reports', 'local_llm_metrics.csv'), '
         const serverSrc = fs.readFileSync(path.join(__dirname, "..", "src", "broker", "server.ts"), "utf8");
         assert.ok(serverSrc.includes("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "server.ts must isolate agy CLI prewarm via AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
         assert.ok(!serverSrc.includes("switchAgyAccount("), "server.ts must not mutate global credentials via switchAgyAccount");
+        assert.ok(!serverSrc.includes('"--disable", "skills"'), "server.ts must not pass removed --disable skills flag to Codex CLI");
+        assert.ok(serverSrc.includes("unknown feature flag"), "server.ts must include Codex CLI unknown-flag minimal fallback");
       }
     } finally {
       if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = savedLocalAppData;

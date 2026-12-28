@@ -60,6 +60,8 @@ export class AgyQuotaClient {
       activeAgy2Account?: string;
       appStorageAgy2Account?: string;
       defaultTargetEmail?: string;
+      unifiedTargetEmail?: string;
+      ideTargetEmail?: string;
     };
     cachedAt: number;
     authFingerprint?: string;
@@ -69,6 +71,7 @@ export class AgyQuotaClient {
   private static clientSecretsCache = new Map<string, { mtimeMs: number; secrets: string[] }>();
   private static agyVersionCache = new Map<string, { mtimeMs: number; version: string }>();
   private static availableModelsCache = new Map<string, { fetchedAt: number; models: AgyModelInfo[]; raw?: any }>();
+  private static tokenInfoCache = new Map<string, { verified: boolean; email?: string; isCliClient: boolean }>();
   private static readonly AVAILABLE_MODELS_TTL_MS = 30 * 60 * 1000;
   private extensionPath: string;
 
@@ -136,12 +139,14 @@ export class AgyQuotaClient {
 
   public static getAuthStateFingerprint(): string {
     const appData = process.env.APPDATA;
-    const ideVscdbMtime = AgyQuotaClient.getPathMtimeMs(AgyQuotaClient.getStateVscdbPath());
+    const ideVscdbPath = AgyQuotaClient.getStateVscdbPath();
+    const ideVscdbMtime = AgyQuotaClient.getPathMtimeMs(ideVscdbPath);
+    const ideVscdbWalMtime = AgyQuotaClient.getPathMtimeMs(ideVscdbPath ? `${ideVscdbPath}-wal` : undefined);
     const scopeMtime = appData
       ? AgyQuotaClient.getPathMtimeMs(path.join(appData, 'Antigravity', 'credential-user-scope'))
       : undefined;
     const appStorage = AgyQuotaClient.readAppStorageLoginEmail();
-    return `${ideVscdbMtime ?? ''}|${scopeMtime ?? ''}|${appStorage.mtimeMs ?? ''}|${appStorage.email}|${AgyQuotaClient.prewarmBaselineOverride ?? ''}`;
+    return `${ideVscdbMtime ?? ''}|${ideVscdbWalMtime ?? ''}|${scopeMtime ?? ''}|${appStorage.mtimeMs ?? ''}|${appStorage.email}|${AgyQuotaClient.prewarmBaselineOverride ?? ''}`;
   }
 
   public getAuthStateFingerprint(): string {
@@ -203,12 +208,14 @@ export class AgyQuotaClient {
     activeAgy2Account?: string;
     appStorageAgy2Account?: string;
     defaultTargetEmail?: string;
+    unifiedTargetEmail?: string;
+    ideTargetEmail?: string;
   }> {
     const now = Date.now();
     const currentFingerprint = AgyQuotaClient.getAuthStateFingerprint();
     if (
       AgyQuotaClient.cachedCredentials &&
-      now - AgyQuotaClient.cachedCredentials.cachedAt < 10_000 &&
+      now - AgyQuotaClient.cachedCredentials.cachedAt < 3_000 &&
       AgyQuotaClient.cachedCredentials.authFingerprint === currentFingerprint
     ) {
       return AgyQuotaClient.cachedCredentials.data;
@@ -222,6 +229,8 @@ export class AgyQuotaClient {
       activeAgy2Account?: string;
       appStorageAgy2Account?: string;
       defaultTargetEmail?: string;
+      unifiedTargetEmail?: string;
+      ideTargetEmail?: string;
     };
     try {
       const stdout = await this.execFileAsync(
@@ -272,6 +281,39 @@ export class AgyQuotaClient {
       }
     }
     return 0;
+  }
+
+  private async verifyTokenOwnerAndClient(accessToken: string): Promise<{ verified: boolean; email?: string; isCliClient: boolean }> {
+    const hash = createHash('sha256').update(accessToken).digest('hex');
+    const cached = AgyQuotaClient.tokenInfoCache.get(hash);
+    if (cached) return cached;
+    try {
+      const info = await new Promise<any>((resolve, reject) => {
+        const req = https.get(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
+              reject(new Error(`HTTP ${res.statusCode}`));
+              return;
+            }
+            try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+            catch (e) { reject(e); }
+          });
+        });
+        req.setTimeout(5000, () => req.destroy(new Error('tokeninfo timeout')));
+        req.on('error', reject);
+      });
+      const result = {
+        verified: true,
+        email: typeof info?.email === 'string' ? info.email : undefined,
+        isCliClient: typeof info?.aud === 'string' && info.aud.startsWith('1071006060591-'),
+      };
+      AgyQuotaClient.tokenInfoCache.set(hash, result);
+      return result;
+    } catch {
+      return { verified: false, isCliClient: true };
+    }
   }
 
   public async writeCredential(
@@ -524,10 +566,11 @@ export class AgyQuotaClient {
     const accountsMap: Record<string, AccountQuotaInfo> = {};
     const gcpProjectsMap: Record<string, GcpProjectQuotaInfo> = {};
 
-    const activeIdeAccount = allCreds.activeIdeAccount || undefined;
+    const activeIdeAccount = allCreds.activeIdeAccount || allCreds.ideTargetEmail || undefined;
     const activeAgy2Account =
       AgyQuotaClient.prewarmBaselineOverride ||
       allCreds.activeAgy2Account ||
+      allCreds.unifiedTargetEmail ||
       allCreds.defaultTargetEmail ||
       allCreds.appStorageAgy2Account ||
       undefined;
@@ -561,6 +604,7 @@ export class AgyQuotaClient {
               } else if (rawToken.refresh_token) {
                 token = await this.refreshAccessToken(rawToken.refresh_token, agyPath);
                 await this.writeCredential(`gemini:antigravity:${email}`, email, token.access_token, rawToken.refresh_token);
+                await this.writeCredential(`integrated-power:agy:${email}`, email, token.access_token, rawToken.refresh_token);
               }
             }
             if (token) {
@@ -609,6 +653,7 @@ export class AgyQuotaClient {
                 AgyQuotaClient.inMemoryCachedTokens.set(email, { token: fresh, credentialKey: newKey });
 
                 await this.writeCredential(`gemini:antigravity:${email}`, email, fresh.access_token, rawTokenRef.refresh_token);
+                await this.writeCredential(`integrated-power:agy:${email}`, email, fresh.access_token, rawTokenRef.refresh_token);
 
                 return await this.requestJson(url, {
                   method: 'POST',
@@ -625,7 +670,20 @@ export class AgyQuotaClient {
           });
 
           if (!accountRes.cloudaicompanionProject) {
-            throw new Error('Cloud Code did not return a quota project.');
+            const tosBlocked = Array.isArray(accountRes?.ineligibleTiers)
+              && accountRes.ineligibleTiers.some((t: any) => t?.reasonCode === 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT');
+            throw new Error(
+              tosBlocked
+                ? 'Antigravity 2.0 통합 토큰은 쿼터 API와 호환되지 않습니다. 터미널에서 해당 계정으로 agy 로그인을 1회 진행해 주세요.'
+                : 'Cloud Code did not return a quota project.'
+            );
+          }
+
+          if (credData.source !== 'ip-vault' && currentToken?.access_token && rawTokenRef?.refresh_token) {
+            const tokenCheck = await this.verifyTokenOwnerAndClient(currentToken.access_token);
+            if (tokenCheck.verified && tokenCheck.isCliClient && (!tokenCheck.email || tokenCheck.email.toLowerCase() === email.toLowerCase())) {
+              await this.writeCredential(`integrated-power:agy:${email}`, email, currentToken.access_token, rawTokenRef.refresh_token);
+            }
           }
 
           let quotaRes: any;

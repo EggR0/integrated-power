@@ -351,6 +351,32 @@ async function main() {
     assert.strictEqual(extractedAuth.access_token, "ya29.synthetic_access_token");
     assert.strictEqual(extractedAuth.refresh_token, "1//synthetic_refresh_token");
 
+    // Verify google.google-antigravity (IDE 2.x) overrides stale antigravityUnifiedStateSync.userStatus
+    const v2AuthRaw = execFileSync("python", [
+      "-c",
+      [
+        "import json, os, sqlite3, importlib.util, sys",
+        "db_path = os.path.join(sys.argv[1], 'state-v2.vscdb')",
+        "con = sqlite3.connect(db_path)",
+        "con.execute('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)')",
+        "con.execute('INSERT INTO ItemTable VALUES (?, ?)', ('antigravityUnifiedStateSync.userStatus', b'stale-ide@example.com'))",
+        "con.execute('INSERT INTO ItemTable VALUES (?, ?)', ('antigravityUnifiedStateSync.oauthToken', b'ya29.stale_access_token 1//stale_refresh_token'))",
+        "con.execute('INSERT INTO ItemTable VALUES (?, ?)', ('google.google-antigravity', json.dumps({'antigravity-storage': {'agy.onboarding.lastLoginUsername': 'fresh-ide@example.com'}}).encode('utf-8')))",
+        "con.commit(); con.close()",
+        "spec = importlib.util.spec_from_file_location('extract_ide_auth', sys.argv[2])",
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)",
+        "res = mod.extract_auth(ide_db_path=db_path, app_storage_path=os.path.join(sys.argv[1], 'missing.json'))",
+        "print(json.dumps(res))",
+      ].join("\n"),
+      authFixtureDir,
+      extractScriptPath,
+    ], { encoding: "utf8" });
+    const v2Auth = JSON.parse(v2AuthRaw.trim());
+    assert.strictEqual(v2Auth.email, "fresh-ide@example.com", "google.google-antigravity must take precedence over stale userStatus");
+    assert.strictEqual(v2Auth.source, "google.google-antigravity");
+    assert.strictEqual(v2Auth.access_token, null, "IDE 2.x auth must never mix legacy 1.x oauthToken");
+    assert.strictEqual(v2Auth.refresh_token, null, "IDE 2.x auth must never mix legacy 1.x refresh_token");
+
     // Verify TokenManager propagates activeIdeAccountEmail, activeAgy2AccountEmail, and same-account flags
     const dualAccountManager = new TokenManager(host);
     dualAccountManager.agyQuotaClient = {
